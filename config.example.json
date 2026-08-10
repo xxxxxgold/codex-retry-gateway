@@ -14,6 +14,36 @@
   "guard_retry_attempts": 5,
   "capacity_error_action": "retry_then_pass_through",
   "http_429_action": "pass_through",
+  "capacity_retry": {
+    "enabled": true,
+    "max_retries": 5,
+    "interval_ms": 1000
+  },
+  "http_429_retry": {
+    "enabled": false,
+    "max_retries": 3,
+    "interval_ms": 1000
+  },
+  "upstream_unavailable_retry": {
+    "enabled": false,
+    "max_retries": 3,
+    "interval_ms": 1000
+  },
+  "http_4xx_retry": {
+    "enabled": false,
+    "max_retries": 3,
+    "interval_ms": 1000
+  },
+  "http_5xx_retry": {
+    "enabled": false,
+    "max_retries": 3,
+    "interval_ms": 1000
+  },
+  "error_message_retry": {
+    "enabled": false,
+    "max_retries": 3,
+    "interval_ms": 1000
+  },
   "latency_guard": {
     "enabled": false,
     "first_progress_timeout_ms": 0,

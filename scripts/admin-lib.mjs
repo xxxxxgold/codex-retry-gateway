@@ -44,6 +44,26 @@ const DEFAULT_LATENCY_GUARD = {
   first_progress_action: "return_502",
   total_timeout_ms: 0,
 };
+const DEFAULT_RETRY_POLICY = {
+  enabled: false,
+  max_retries: 3,
+  interval_ms: 1000,
+};
+const DEFAULT_CAPACITY_RETRY = {
+  enabled: true,
+  max_retries: 5,
+  interval_ms: 1000,
+};
+const DEFAULT_HTTP_429_RETRY = {
+  enabled: false,
+  max_retries: 3,
+  interval_ms: 1000,
+};
+const DEFAULT_ERROR_MESSAGE_RETRY = {
+  enabled: false,
+  max_retries: 3,
+  interval_ms: 1000,
+};
 
 function escapeRegExp(value) {
   return `${value}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -115,6 +135,53 @@ function normalizeLatencyGuardConfig(value) {
     normalized.enabled = false;
   }
   return normalized;
+}
+
+function normalizeRetryPolicyInteger(value, fallback, maximum) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 && value <= maximum ? value : fallback;
+  }
+  if (typeof value !== "string") {
+    return fallback;
+  }
+  const text = value.trim();
+  if (!/^[+-]?\d+$/.test(text)) {
+    return fallback;
+  }
+  const parsed = Number(text);
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= maximum ? parsed : fallback;
+}
+
+function normalizeRetryPolicy(value, fallback = DEFAULT_RETRY_POLICY) {
+  const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  // 生命周期迁移按字段回退，避免一个坏字段覆盖同组其它合法自定义值。
+  return {
+    enabled: typeof source.enabled === "boolean" ? source.enabled : fallback.enabled,
+    max_retries: normalizeRetryPolicyInteger(
+      source.max_retries,
+      fallback.max_retries,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    interval_ms: normalizeRetryPolicyInteger(
+      source.interval_ms,
+      fallback.interval_ms,
+      MAX_TIMER_DELAY_MS,
+    ),
+  };
+}
+
+function buildLegacyRetryPolicy(action, guardRetryAttempts, fallback) {
+  const normalizedAction = normalizeUpstreamErrorAction(action, "pass_through");
+  return normalizeRetryPolicy(
+    {
+      enabled:
+        normalizedAction === "retry_then_pass_through" ||
+        normalizedAction === "retry_then_502",
+      max_retries: guardRetryAttempts,
+      interval_ms: 0,
+    },
+    fallback,
+  );
 }
 
 export function parseOptions(argv, { booleanFlags = [] } = {}) {
@@ -739,6 +806,30 @@ async function applyInstallForCurrentProvider({
   const legacyCapacityAction = retryUpstreamCapacityErrors
     ? DEFAULT_CAPACITY_ERROR_ACTION
     : "pass_through";
+  const guardRetryAttempts = normalizeGuardRetryAttempts(existingGatewayConfig?.guard_retry_attempts);
+  const capacityErrorAction = normalizeUpstreamErrorAction(
+    existingGatewayConfig?.capacity_error_action,
+    legacyCapacityAction,
+  );
+  const http429Action = normalizeUpstreamErrorAction(
+    existingGatewayConfig?.http_429_action,
+    DEFAULT_HTTP_429_ACTION,
+  );
+  const hasLegacyCapacityPolicy = Boolean(existingGatewayConfig) &&
+    (
+      existingGatewayConfig.capacity_error_action !== undefined ||
+      existingGatewayConfig.retry_upstream_capacity_errors !== undefined
+    );
+  const capacityRetry = existingGatewayConfig?.capacity_retry !== undefined
+    ? normalizeRetryPolicy(existingGatewayConfig.capacity_retry, DEFAULT_CAPACITY_RETRY)
+    : hasLegacyCapacityPolicy
+      ? buildLegacyRetryPolicy(capacityErrorAction, guardRetryAttempts, DEFAULT_CAPACITY_RETRY)
+      : { ...DEFAULT_CAPACITY_RETRY };
+  const http429Retry = existingGatewayConfig?.http_429_retry !== undefined
+    ? normalizeRetryPolicy(existingGatewayConfig.http_429_retry, DEFAULT_HTTP_429_RETRY)
+    : existingGatewayConfig?.http_429_action !== undefined
+      ? buildLegacyRetryPolicy(http429Action, guardRetryAttempts, DEFAULT_HTTP_429_RETRY)
+      : { ...DEFAULT_HTTP_429_RETRY };
   const gatewayConfig = {
     listen_host: listenHost,
     listen_port: listenPort,
@@ -760,15 +851,18 @@ async function applyInstallForCurrentProvider({
       existingGatewayConfig?.non_stream_status_code === undefined || existingGatewayConfig?.non_stream_status_code === null
         ? 502
         : Number.parseInt(`${existingGatewayConfig.non_stream_status_code}`, 10),
-    guard_retry_attempts: normalizeGuardRetryAttempts(existingGatewayConfig?.guard_retry_attempts),
+    guard_retry_attempts: guardRetryAttempts,
     retry_upstream_capacity_errors: retryUpstreamCapacityErrors,
-    capacity_error_action: normalizeUpstreamErrorAction(
-      existingGatewayConfig?.capacity_error_action,
-      legacyCapacityAction,
-    ),
-    http_429_action: normalizeUpstreamErrorAction(
-      existingGatewayConfig?.http_429_action,
-      DEFAULT_HTTP_429_ACTION,
+    capacity_error_action: capacityErrorAction,
+    http_429_action: http429Action,
+    capacity_retry: capacityRetry,
+    http_429_retry: http429Retry,
+    upstream_unavailable_retry: normalizeRetryPolicy(existingGatewayConfig?.upstream_unavailable_retry),
+    http_4xx_retry: normalizeRetryPolicy(existingGatewayConfig?.http_4xx_retry),
+    http_5xx_retry: normalizeRetryPolicy(existingGatewayConfig?.http_5xx_retry),
+    error_message_retry: normalizeRetryPolicy(
+      existingGatewayConfig?.error_message_retry,
+      DEFAULT_ERROR_MESSAGE_RETRY,
     ),
     latency_guard: normalizeLatencyGuardConfig(existingGatewayConfig?.latency_guard),
     stream_action: legacyContinuationRuleMode
@@ -1002,6 +1096,33 @@ export async function launchUi({
       reusableGatewayConfig.http_429_action = normalizeUpstreamErrorAction(
         reusableGatewayConfig.http_429_action,
         DEFAULT_HTTP_429_ACTION,
+      );
+      reusableGatewayConfig.capacity_retry = reusableGatewayConfig.capacity_retry === undefined
+        ? buildLegacyRetryPolicy(
+            reusableGatewayConfig.capacity_error_action,
+            reusableGatewayConfig.guard_retry_attempts,
+            DEFAULT_CAPACITY_RETRY,
+          )
+        : normalizeRetryPolicy(reusableGatewayConfig.capacity_retry, DEFAULT_CAPACITY_RETRY);
+      reusableGatewayConfig.http_429_retry = reusableGatewayConfig.http_429_retry === undefined
+        ? buildLegacyRetryPolicy(
+            reusableGatewayConfig.http_429_action,
+            reusableGatewayConfig.guard_retry_attempts,
+            DEFAULT_HTTP_429_RETRY,
+          )
+        : normalizeRetryPolicy(reusableGatewayConfig.http_429_retry, DEFAULT_HTTP_429_RETRY);
+      reusableGatewayConfig.upstream_unavailable_retry = normalizeRetryPolicy(
+        reusableGatewayConfig.upstream_unavailable_retry,
+      );
+      reusableGatewayConfig.http_4xx_retry = normalizeRetryPolicy(
+        reusableGatewayConfig.http_4xx_retry,
+      );
+      reusableGatewayConfig.http_5xx_retry = normalizeRetryPolicy(
+        reusableGatewayConfig.http_5xx_retry,
+      );
+      reusableGatewayConfig.error_message_retry = normalizeRetryPolicy(
+        reusableGatewayConfig.error_message_retry,
+        DEFAULT_ERROR_MESSAGE_RETRY,
       );
       reusableGatewayConfig.latency_guard = normalizeLatencyGuardConfig(
         reusableGatewayConfig.latency_guard,

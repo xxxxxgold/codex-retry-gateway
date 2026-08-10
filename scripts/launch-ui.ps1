@@ -182,6 +182,59 @@ if (-not $canReuseExistingInstall) {
     } else {
       $reusableGatewayConfig.http_429_action = $http429Action
     }
+    $capacityRetry = if ($null -eq $reusableGatewayConfig.PSObject.Properties["capacity_retry"]) {
+      New-LegacyRetryPolicy `
+        -Action $capacityErrorAction `
+        -GuardRetryAttempts ([long]$reusableGatewayConfig.guard_retry_attempts) `
+        -DefaultEnabled $true `
+        -DefaultMaxRetries 5
+    } else {
+      Normalize-RetryPolicy `
+        -Value $reusableGatewayConfig.capacity_retry `
+        -DefaultEnabled $true `
+        -DefaultMaxRetries 5
+    }
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["capacity_retry"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "capacity_retry" -NotePropertyValue $capacityRetry
+    } else {
+      $reusableGatewayConfig.capacity_retry = $capacityRetry
+    }
+    $http429Retry = if ($null -eq $reusableGatewayConfig.PSObject.Properties["http_429_retry"]) {
+      New-LegacyRetryPolicy `
+        -Action $http429Action `
+        -GuardRetryAttempts ([long]$reusableGatewayConfig.guard_retry_attempts)
+    } else {
+      Normalize-RetryPolicy -Value $reusableGatewayConfig.http_429_retry
+    }
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["http_429_retry"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "http_429_retry" -NotePropertyValue $http429Retry
+    } else {
+      $reusableGatewayConfig.http_429_retry = $http429Retry
+    }
+    $upstreamUnavailableRetry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "upstream_unavailable_retry")
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["upstream_unavailable_retry"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "upstream_unavailable_retry" -NotePropertyValue $upstreamUnavailableRetry
+    } else {
+      $reusableGatewayConfig.upstream_unavailable_retry = $upstreamUnavailableRetry
+    }
+    $http4xxRetry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "http_4xx_retry")
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["http_4xx_retry"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "http_4xx_retry" -NotePropertyValue $http4xxRetry
+    } else {
+      $reusableGatewayConfig.http_4xx_retry = $http4xxRetry
+    }
+    $http5xxRetry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "http_5xx_retry")
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["http_5xx_retry"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "http_5xx_retry" -NotePropertyValue $http5xxRetry
+    } else {
+      $reusableGatewayConfig.http_5xx_retry = $http5xxRetry
+    }
+    $errorMessageRetry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "error_message_retry")
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["error_message_retry"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "error_message_retry" -NotePropertyValue $errorMessageRetry
+    } else {
+      $reusableGatewayConfig.error_message_retry = $errorMessageRetry
+    }
     $latencyGuard = Normalize-LatencyGuard -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "latency_guard")
     if ($null -eq $reusableGatewayConfig.PSObject.Properties["latency_guard"]) {
       $reusableGatewayConfig | Add-Member -NotePropertyName "latency_guard" -NotePropertyValue $latencyGuard

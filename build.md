@@ -5,6 +5,9 @@
 - Windows 需要 PowerShell 5.1+ 或 PowerShell 7+
 - macOS / Linux 需要 `bash`
 - Node.js 18+
+- 使用历史 SQLite 导入时，PATH 中还必须有可直接执行的 `sqlite3` CLI
+
+仓库没有 `package.json`、lockfile、编译器、Dockerfile、打包产物或 release/publish workflow。这里的“build”指直接运行、语法检查和行为验收，不存在需要先生成的应用 bundle。
 
 ## 直接运行网关
 
@@ -35,7 +38,7 @@ bash ./scripts/launch-ui.sh
 - 手工 install 与 launch 共用恢复控制面；直接 start 也先验证 PID；新进程 health 必须回报自己的 `process_id`
 - 新 child 从 PID 写入开始进入 start 清理事务；写入/启动验证失败时自行终止，确认退出后才清理仍指向该 child 的 PID 文件
 - `config.json` 丢失但旧 gateway 健康时会从状态接口恢复运行时配置；目录型恢复点会在停机前被拒绝
-- stop/restore 遇到缺失配置时会从 state 地址恢复进程身份，无法验证时不会删除 PID/state 或继续恢复
+- stop/restore 遇到缺失配置时会从 state 地址恢复进程身份；空、死亡或无效 PID 会清理，只有存活但无法证明属于 gateway 的 PID 才保留并拒绝误杀
 - 配置迁移启动失败会恢复旧文件，并在迁移前实例健康时按旧配置重新拉起
 - 不依赖 `cc-switch` 安装本体，也不依赖 `cc-switch` 路由模式
 - macOS / Linux 入口依赖 `bash` 和 `Node.js 18+`
@@ -89,6 +92,7 @@ http://127.0.0.1:4610/__codex_retry_gateway/ui
 
 - 打开 TG 群入口：`https://t.me/AI_INPUT_IM`
 - 查看当前接管状态
+- 查看最近 100 条代理请求的准备/运行/完成/失败状态、拦截与恢复结果、HTTP、attempt/retry、token、输出 TPS 和耗时；点击请求查看最近 25 次 attempt 详情。页面显示条数可设置为 `1-100`，偏好保存在浏览器本地，敏感 query 值会脱敏
 - 查看本次启动以来的实时日志
 - 查看当前规则命中总数、实际拦截总数与实际拦截占比
 - 查看 reasoning 行为统计大盘、高频 token 排行、候选特征组合与最近样本
@@ -96,35 +100,40 @@ http://127.0.0.1:4610/__codex_retry_gateway/ui
 - 按统一 Profile 运行 reasoning 特征分析，展示 `analysis_value`、`conclusion`、字段覆盖率、候选摘要和基线对比
 - 导出 reasoning 行为统计 JSON / CSV
 - 启动历史导入预检并分析后台任务，先判断历史数据是否具备 reasoning 行为特征分析价值
-- 管理页热更新 `intercept_rule_mode` / `reasoning_match_mode` / `reasoning_equals` / `stream_action` / `endpoints` / `non_stream_status_code` / `guard_retry_attempts` / `capacity_error_action` / `http_429_action` / `latency_guard` / `log_match`
+- 管理页热更新 `intercept_rule_mode` / `reasoning_match_mode` / `reasoning_equals` / `stream_action` / `endpoints` / `non_stream_status_code` / `guard_retry_attempts` / `capacity_retry` / `http_429_retry` / `upstream_unavailable_retry` / `http_4xx_retry` / `http_5xx_retry` / `error_message_retry` / `latency_guard` / `log_match`
 - `continuation_marker_text` 支持配置/API 保存，当前管理页不单独提供输入框
 - 一键恢复 Codex 原设置并关闭 gateway
+
+安全边界：以上管理页面和 API 当前没有认证、授权、Origin/CSRF 校验或 CSP，只允许可信单用户 loopback 使用。不要使用非 loopback 监听、Docker/端口映射、反向代理、隧道或远程转发暴露；反向代理本身不能补齐这些控制。状态接口还会返回 upstream 和本机绝对路径，请求详情会返回每侧最多 `64 KiB` 的未脱敏请求/响应正文，历史导入 `source_paths` 只能由受信任操作者提供。
 
 拦截规则模式说明：
 
 - `reasoning_tokens` 是默认并推荐的稳定主规则；默认 `reasoning_match_mode=formula_518n_minus_2`，会匹配 `516、1034、1552、2070...` 等所有符合公式的值。
 - `reasoning_match_mode=manual` 会切回手动 `reasoning_equals` 列表；公式模式下 `reasoning_equals` 只保留为回退/参考列表。
 - `final_answer_only_high_xhigh` 是实验收窄规则，仅在 `reasoning.effort=high/xhigh` 下拦截 `final answer only + commentary not observed + no tool call + no reasoning item`，且 `reasoning_tokens=null/缺失` 或非 0 的响应结构；普通 `reasoning_tokens=0` 只观察落盘，不触发该实验规则。它可能漏掉仍影响正确性的 516 样本，不建议替代默认 516/1034/1552 主拦截。
-- `none` 不使用 reasoning 规则，直接透传正常流式响应并继续全量采集；Capacity、HTTP 429 与响应超时仍可独立叠加。
+- `none` 不使用 reasoning 规则，直接透传正常流式响应并继续全量采集；六组错误策略与响应超时仍可独立叠加。
 - 三个规则模式三选一；`intercept_streaming` / `intercept_non_streaming` 只控制命中当前 reasoning 规则后是否真正拦截。
 - `stream_action=continuation_recovery` 是流式命中动作，不是拦截规则；仅在 `reasoning_tokens` 主规则命中时，对 `/responses` 与 `/v1/responses` 的流式响应尝试内部续写。`final_answer_only_high_xhigh` 实验规则不触发安全续写，只共用 `guard_retry_attempts` 做普通内部重试/最终拦截。续写请求会删除 `previous_response_id`，只显式 replay 原始 input 并追加 `phase=commentary` 标记，默认不自动请求 `reasoning.encrypted_content`，续写 replay 会过滤原始 input 中的 reasoning item / `encrypted_content`，安全模式下即使原请求显式 include 且本轮未命中，也会在所有下游响应体和本地请求摘要中剥离 `encrypted_content`，包括 Capacity/429 透传错误体；也不 replay 命中轮 encrypted reasoning item，不限定特定 token 公式。
-- `guard_retry_attempts` 默认 `5`，是单个客户端请求共享的内部追加尝试预算；reasoning 普通重试、Responses 续写恢复、Capacity、HTTP 429 与首 progress 超时重试都共用这里。
+- `guard_retry_attempts` 默认 `5`，是 reasoning 普通重试、Responses 续写恢复与首 progress 超时的共享内部追加尝试预算；六组错误策略分别使用自己的 `max_retries`。
 - `stream_action=continuation_recovery` 复用 `guard_retry_attempts` 控制最大安全续写次数；安全续写后的后续轮如果再次命中，会继续安全续写，耗尽后仍命中才返回拦截状态；各命中轮 lifecycle / reasoning item / tentative final answer / message / tool call / convenience `output_text` 不透给客户端，最终下游 SSE 以干净完成轮的 lifecycle 为准。
 - `remote_compaction_v2` 只是 beta feature 标记，不单独识别为压缩请求；只有显式 `context_compaction` 且 `reasoning_tokens=0` 的响应会豁免，`516/1034/1552` 等命中值仍按当前规则处理并受 `guard_retry_attempts` 控制。
-- `capacity_error_action` 默认 `retry_then_pass_through`，只精确匹配既有 Capacity 错误；`http_429_action` 默认 `pass_through`，处理剩余通用 HTTP 429 并遵守 `Retry-After`。二者支持 `pass_through`、`return_502`、`retry_then_pass_through`、`retry_then_502`。
+- 管理页只展示 `capacity_retry`、`http_429_retry`、`upstream_unavailable_retry`、`http_4xx_retry`、`http_5xx_retry`、`error_message_retry` 六组配置；每组都有 `enabled`、`max_retries`、`interval_ms`。Capacity 默认开启 `5` 次，其余默认关闭 `3` 次，默认间隔均为 `1000ms`。
+- 分类顺序固定为 Capacity -> HTTP 429 -> HTTP 502/503 -> 其它 4xx -> 其它 5xx -> 结构化 `error.message`。非 Capacity 的 502/503 只按状态码分类；兜底只读取受支持 JSON/SSE 结构中的 `error.message`。
+- 普通代理不得在单个 attempt 内隐藏 transport 补偿。每次真实 `fetch` 都必须形成独立 attempt；命中 `endpoints` 的 `TypeError("fetch failed")` 复用 `upstream_unavailable_retry.enabled/max_retries/interval_ms`，但保持 `upstream_http_status=null`。列表外路径、策略关闭或预算耗尽时不再派发并返回稳定 `502/upstream_error/upstream_fetch_failed`。transport attempt 结束后立即关闭其首 progress 窗口，配置化等待不得被旧 attempt 的 first-progress timer 中断或误消耗 `guard_retry_attempts`。
+- 旧 `capacity_error_action`、`http_429_action`、`retry_upstream_capacity_errors` 只保留给旧配置/API 迁移，不在新管理页显示。新对象决定是否重试，旧动作只保留耗尽后透传/502 的兼容终态，写盘重启后语义不得降级；新旧字段全部缺失时直接使用声明默认对象。
 - `latency_guard` 默认关闭；首个有效输出超时可直接 502 或按共享预算重试后 502，总 deadline 跨 attempt 不重置。已经透传后不能改写 502，只能断连并落盘。
-- `endpoints` 同时限定 reasoning、Capacity、HTTP 429 与 latency guard；列表外路径必须全部旁路这些策略。
-- 两个 latency 阈值只接受 `0..2_147_483_647` 的整数；Retry-After 等待中命中总 deadline 必须复用当前 attempt 返回 timeout 502，不能静默结束或重复落盘。
+- `endpoints` 同时限定 reasoning、六组错误策略与 latency guard；列表外路径必须全部旁路这些策略。
+- 两个 latency 阈值和六组 `interval_ms` 只接受 `0..2_147_483_647` 的整数；固定等待中命中总 deadline 必须复用当前 attempt 返回 timeout 502，不能静默结束或重复落盘。
 - timer 回调不是 deadline 的唯一真源；非流式 JSON/脱敏、流式 SSE/结构解析、每个 chunk、EOF、reader 异常、retry 派发与客户端写入前都必须按绝对时间复核。流式 chunk 必须先收口检查上限，再按 total、first-progress 顺序复核；测试要让前几个 lifecycle 在 deadline 前到达、后续 lifecycle 首次跨线，不能只测首 chunk 已过期。
 - reader 发生预期终止时，模型归档、日志、错误体和可撤回 header copy 完成后，必须在 `writeHead` 或前导缓冲 flush 前再次按 `total -> first-progress` 复核；跨线后只能落 timeout 结果，不能返回普通 termination 502 或 lifecycle 200。
 - `client_first_write_at_ms` 表示真实客户端写入时刻，必须在 header copy 与 `writeHead` 完成后、紧邻 `res.write()` 记录；不得复用上游 chunk 到达或缓冲 flush 开始时间，也不得早于 `client_headers_sent_at_ms`。
-- Capacity/429、reasoning、续写和首 progress retry 共用统一 pending 派发闸门；header/request 等同步准备必须在最终 deadline 复核和 current 首 progress 计时之前完成，真实 fetch 启动后才增加共享预算、代理总数和 active。旧 attempt 的结束时间/日志范围在 retry 决策时捕获，下一 fetch 启动并让出两个有界事件循环轮次后立即落盘，不得等待下一响应头。过期分支不得保留新 attempt 样本。
-- Capacity/429 的 trigger 在分类时计数，retry/pass-through/502 在动作确定时分别计数；Retry-After 等待被客户端断连或 total deadline 中断时，trigger 仍必须保留且 retry 不得增加。
+- 六组错误策略、transport failure、reasoning、续写和首 progress retry 共用统一 pending 派发闸门；header/request 等同步准备必须在最终 deadline 复核和 current 首 progress 计时之前完成，真实 fetch 启动后才增加对应预算、代理总数和 active。旧 attempt 的结束时间/日志范围在 retry 决策时捕获，下一 fetch 启动并让出两个有界事件循环轮次后立即落盘，不得等待下一响应头。过期分支不得保留新 attempt 样本。
+- 六组策略的 trigger 在分类时计数，retry/pass-through/502 在动作确定时分别计数；固定等待被客户端断连或 total deadline 中断时，trigger 仍必须保留且 retry 不得增加。
 - Windows canonical 配置比较必须保留字符串、数字、布尔数组的值和顺序，同时只忽略对象键顺序。
 - SSE framing 必须覆盖字段名与 JSON 跨 chunk、fallback 后尾随候选、独立/同块/UTF-8 字节级跨 chunk 的 BOM、首个事件即超大的误标候选、LF/CR/CRLF 混合空行和 EOF 纯 CR 终态；检查上限优先于同一 chunk 中迟到的 first-progress timeout；reasoning 保护下的超大事件在未写响应时返回专用 502，在已写响应时 fail-closed 断连；EOF 才命中的 disconnect 规则也必须实际断连。
 - 每个真实 fetch 已启动的 attempt 必须且只能归入 inspected、bypassed、failed 或 active；未派发候选不得增加 inspected 或持久化伪 attempt，模型洞察每个 attempt 只提交一次；已有前序 inspected attempt 时，后续 fetch failure 仍单独增加 failed，保持 `total = inspected + bypassed + failed + active`。
 - none + latency guard 的首 progress 前导缓冲是严格 `1MiB` 硬上限；越界 chunk 不能先进入缓冲数组。
-- `retry_upstream_capacity_errors` 只用于旧配置迁移；新动作字段是最终真源。
+- `capacity_retry` 与 `http_429_retry` 是是否重试、次数和间隔的新配置真源；旧动作字段只用于兼容迁移和保留耗尽后 502 终态。
 
 reasoning 统计落盘说明：
 
@@ -172,15 +181,23 @@ reasoning 统计落盘说明：
 
 ## 本地验证
 
+`scripts/test-gateway-e2e.mjs` 可通过 `SQLITE3_EXE` 指定创建 SQLite 测试夹具时使用的 CLI，但 gateway 子进程仍按命令名 `sqlite3` 从 PATH 查找运行时依赖。因此，完整历史导入 E2E 仍要求 PATH 中可用的 `sqlite3`。测试入口都应使用临时目录和动态端口；仍按下面顺序串行运行，不要同时运行 `.ps1` 包装和其对应 `.mjs`。
+
 直接运行 Node 测试入口：
 
 ```powershell
+node .\test\test-request-links.mjs
+node .\test\test-upstream-error-policy.mjs
+node .\test\test-pre-dispatch-client-disconnect.mjs
 node .\scripts\test-gateway-e2e.mjs
 node .\scripts\test-install-restore.mjs
 node .\scripts\test-launch-ui.mjs
 node .\scripts\test-launch-ui-unix.mjs
 node --check .\gateway.mjs
 node --check .\scripts\admin-lib.mjs
+node --check .\test\test-request-links.mjs
+node --check .\test\test-upstream-error-policy.mjs
+node --check .\test\test-pre-dispatch-client-disconnect.mjs
 node --check .\scripts\test-gateway-e2e.mjs
 node --check .\scripts\test-install-restore.mjs
 node --check .\scripts\test-launch-ui.mjs
@@ -188,16 +205,12 @@ node --check .\scripts\test-launch-ui-unix.mjs
 git diff --check
 ```
 
-四套 E2E 会创建和清理临时 gateway、PID 文件与健康端口，必须按上面顺序串行执行，不要并行运行 `test-launch-ui.mjs` 与其它进程生命周期测试。Codex Desktop 默认 Node 出现后台子进程不退出时，可显式使用：
-
-```powershell
-& 'C:\Users\dashuai\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe' .\scripts\test-gateway-e2e.mjs
-```
+这些 E2E 会创建和清理临时 gateway、PID 文件与健康端口，必须按上面顺序串行执行，不要并行运行 `test-launch-ui.mjs` 与其它进程生命周期测试。`test-upstream-error-policy.mjs` 使用独立假上游验证任意非 Capacity 502/503、其它 4xx/5xx、根层与嵌套 `error.message`、SSE `response.failed`/`event:error`、Capacity/429 优先级、六组独立预算、固定间隔、耗尽透传原正文、已写流式内容后禁止重放，以及 transport `fetch failed` 在策略关闭、1/2 次配置重试、耗尽、列表外路径、等待中断连和 deadline 无法容纳间隔时的真实 attempt/failed/metrics 契约；同时覆盖 request-link 终态、配置 API 部分更新、稀疏配置默认值、旧 502 动作重启保持、六组管理页开关/禁用联动/保存 payload/服务端回填/摘要行为和规则卡片可收缩 CSS 布局契约。测试默认使用动态空闲端口并拒绝 `4610`，同时校验 health 的 `process_id`。`test-install-restore.mjs` 还覆盖 Windows 旧策略迁移时超过 Int32 的安全整数预算。`test-pre-dispatch-client-disconnect.mjs` 通过临时 preload 只延迟一次本地 `state.json` 读取，验证客户端在真实 fetch 前断开时，上游请求、代理总数、active、attempt 和 retry 均不增加，请求链接仍按 `client_disconnected` 收口。`test-request-links.mjs` 覆盖 preparing/running/completed/failed、Responses/Chat Completions 的 input、cached input、cache creation、reasoning、output、total Token、列表输入扣除缓存、缺失 Token 子字段省略、双 HTTP 标签与三表统一列顺序、请求表并发取同一 request-links 快照且不被 status attempt 指标覆盖、TPS、429 与 transport 配置化重试的逐 attempt 详情、429 重试恢复与耗尽透传失败状态、413 本地拒绝、详情 API、请求/响应正文未脱敏展示与 64 KiB 截断、JSON/SSE `data:` 格式化、英文 Token/max 文案、100 条滚动上限、正在请求条目优先保留和中文 UI 结构；默认使用动态空闲端口，也可通过 `REQUEST_LINKS_TEST_PORT=4611` 固定到隔离端口，且会明确拒绝 `4610` 并校验 health 的 `process_id` 必须属于本次测试子进程。可见浏览器夹具使用 `REQUEST_LINKS_TEST_HOLD=1`；再加 `REQUEST_LINKS_TEST_STOP_BEFORE_READY=1` 可自动验证 stop 在 HOLD 回调安装前到达时仍能正常释放并退出。如果系统有多个 Node 版本，先用 `Get-Command node` 和 `node --version` 确认实际运行的是 Node.js 18+；不要把某台机器的 Codex runtime 绝对路径写进共享命令。
 
 涉及 PowerShell 变更时继续执行 AST 解析：
 
 ```powershell
-$files = @('.\scripts\common.ps1', '.\scripts\install-for-current-provider.ps1', '.\scripts\launch-ui.ps1')
+$files = git ls-files '*.ps1'
 foreach ($file in $files) {
   $tokens = $null
   $errors = $null
@@ -219,7 +232,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test-install-restore.ps1
 
 - 工作流：`.github/workflows/macos-smoke.yml`
 - 目的：在 `macos-latest` runner 上补一层真实 macOS / Unix 入口冒烟
-- 当前状态：仓库侧已手动禁用，默认不在 push / PR 时自动运行；常规验收优先使用上面的本地验证命令
+- YAML trigger：push 到 `main` / `codex/**`，以及 `pull_request`；没有 `workflow_dispatch`
+- 远端状态（2026-08-08 GitHub API）：上游 `nonononull/codex-retry-gateway` 为 `disabled_manually`；当前 fork `xxxxxgold/codex-retry-gateway` 返回已注册 workflow 数为 `0`
+- 远端状态会变化；重新启用后由下一次符合条件的 push/PR 触发，不能把“文件中有 trigger”和“远端当前启用”混为一件事
 - 当前命令：
 
 ```bash
@@ -229,6 +244,8 @@ node ./scripts/test-launch-ui-unix.mjs
 ## 本机真实验证命令
 
 以下命令会访问当前 `127.0.0.1:4610` 上实际运行的 gateway，只作为可选实机验证；需要维护窗口，不属于 PR 合并前必跑项，也不要在承载重要 Codex 会话时贸然执行重启/切换类操作。
+
+这些命令只验证当前进程的 HTTP/JSON 契约，不验证管理面认证、CSRF、CSP 或公网部署安全；当前实现也不支持这些部署形态。
 
 ```powershell
 Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:4610/__codex_retry_gateway/health'
@@ -261,6 +278,7 @@ Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:4610/__codex_retry_gateway/
 - JSON 中包含 `analytics_ready: true`。
 - 不应包含完整 prompt、完整 answer 或 Authorization。
 - `31` 天以内保持同步导出；`32` 天及以上应返回 `202` 并创建后台导出任务。
+- 当前实现没有导出日期跨度硬上限或 active job 并发配额；只在受信任 loopback 环境使用合理范围，不能把后台化等同于资源隔离。
 - 后台导出任务应按日期分段处理，UI 显示进度条和“可以继续正常使用 gateway”的提醒，完成后提供下载链接。
 
 ```powershell
@@ -343,6 +361,8 @@ Invoke-RestMethod -UseBasicParsing "http://127.0.0.1:4610/__codex_retry_gateway/
 - 导出期间普通代理请求不需要等待该任务完成。
 
 历史导入分析任务检查示例：
+
+请求中的 `source_paths` 会解析为本机绝对路径并读取固定 SQLite 聚合或 session 文件元数据，只能用于受控本机测试/分析，不接受非受信任输入。
 
 ```powershell
 $job = Invoke-RestMethod -Method Post -ContentType 'application/json' -Body '{}' -UseBasicParsing 'http://127.0.0.1:4610/__codex_retry_gateway/api/analytics/imports/run'

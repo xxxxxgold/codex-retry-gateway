@@ -5,6 +5,104 @@
 - 早期排错记录里出现的 `guard_retry_attempts=3` 是历史默认；当前项目默认以 `gateway.mjs`、`config.example.json`、`README.md` 和 `build.md` 为准，默认值已经调整为 `5`。
 - `stream_action=continuation_recovery` 只让 `reasoning_tokens` 主规则命中的 Responses 流式请求进入安全续写；`final_answer_only_high_xhigh` 实验规则即使选择该动作，也只共用 `guard_retry_attempts` 做普通内部重试/最终拦截。
 
+## 2026-08-10 根入口 start.cmd 无法回退到 Windows PowerShell
+
+### 现象
+
+- 机器只有 Windows PowerShell 5.1、没有 `pwsh.exe` 时，根目录 `start.cmd` 报 `PowerShell executable not found`，不会执行 `start.ps1`。
+
+### 根因与处理
+
+- `where powershell.exe` 位于括号块内，而后续判断使用 `%ERRORLEVEL%`；批处理解析阶段会提前展开该变量，读到前一次 `where pwsh.exe` 的失败码。
+- 将两处判断改为运行期求值的 `if not errorlevel 1`，保留优先使用 `pwsh.exe`、再回退 `powershell.exe` 的原有顺序和默认端口 `4610`。
+
+### 防回归与验证
+
+- `node .\test\test-root-entrypoints.mjs` 先在旧脚本上稳定 RED，修复后在动态隔离端口通过；用仅包含系统目录的 `PATH` 专门覆盖 Windows PowerShell 回退，并继续覆盖 `start.cmd -> start.ps1 -> health/上游透传 -> stop.ps1 -> 配置恢复`。
+- `node .\scripts\test-launch-ui.mjs`、`node .\scripts\test-install-restore.mjs`、`node .\scripts\test-launch-ui-unix.mjs`、`node .\test\test-request-links.mjs`、`node .\test\test-upstream-error-policy.mjs`、`node .\test\test-pre-dispatch-client-disconnect.mjs` 均在动态端口通过。
+- 完整 `node .\scripts\test-gateway-e2e.mjs` 仍在既有模型目录覆盖夹具处收到 404（`test/test-gateway-e2e.mjs:4441`），未归因于本次脚本/测试归位改动；未访问、重启或替换 `127.0.0.1:4610`。
+
+## 2026-08-10 错误重试策略开关被撑成圆形
+
+### 现象
+
+- 六组错误重试策略开关显示为 `38x38px` 的圆形，白色滑块偏上，不能呈现预期的横向胶囊轨道。
+
+### 根因与处理
+
+- 开关位于 `.compact-config-field` 内，通用数字输入规则的 `min-height: 38px` 同时作用到 checkbox；开关专属规则虽然声明 `height: 22px`，但未覆盖最小高度。
+- 在 `.retry-policy-switch input[type="checkbox"]` 中显式设置 `min-height: 22px`，保留 `38x22px`、`border-radius: 999px` 和现有滑块位移，不改变配置或重试行为。
+
+### 防回归与验证
+
+- `node .\test\test-upstream-error-policy.mjs` 先在旧样式上按预期失败，修复后使用动态端口通过；测试锁定开关专属规则的 `min-height: 22px`。
+- `node --check .\gateway.mjs` 与 `node --check .\test\test-upstream-error-policy.mjs` 通过。
+- 隔离 gateway 的可见浏览器实测六个开关均为 `38x22px`，开启态滑块居中，页面无可见错误，console warning/error 为 0，管理页请求均为 2xx；未重启或替换实际运行在 `127.0.0.1:4610` 的 gateway。
+
+## 2026-08-10 管理页拦截规则卡片在桌面双栏下内容越界
+
+### 现象
+
+- 页面进入 `900px` 以上双栏布局后，右侧“拦截规则”卡片内的策略摘要、分组边框和表单控件越过卡片右边界。
+- `1418px` 视口实测规则卡片 `clientWidth=460`、`scrollWidth=524`，策略摘要右侧越过内容边界约 `86px`；整页未产生横向滚动，因此问题容易被卡片外层隐藏。
+
+### 根因
+
+- 右侧规则卡在最大 shell 下只有约 `462px`，扣除卡片和分组 padding 后，错误重试行约有 `390px` 可用宽度。
+- `.retry-policy-row` 却固定要求 `180px + 128px + 148px` 三列和两个 `10px` gap，最小需要 `476px`；它直到视口小于等于 `720px` 才折为单列，与外层 `900px` 双栏断点冲突。
+- 后代 grid 的显式正最小宽度会扩大表单的 min-content，连带前面的策略摘要一起被撑出；只加裁切或横向滚动会掩盖问题并降低表单可用性。
+
+### 处理
+
+- 规则卡片和表单增加 `min-width: 0` 收缩边界，策略摘要允许长标识符断行。
+- 每组错误策略改为“开关独占首行、重试次数与重试间隔使用两个 `minmax(0, 1fr)` 等宽列”；`720px` 以下继续沿用单列布局。
+- 不改变顶层状态卡/规则卡双栏比例，不修改配置、保存或重试语义。
+
+### 防回归与验证
+
+- `test/test-upstream-error-policy.mjs` 先在旧三列样式上按预期失败，再锁定两列可收缩轨道、首个字段跨整行、表单收缩边界、摘要长词断行和 `720px` 单列回退；回归命令：`node .\test\test-upstream-error-policy.mjs`。
+- 隔离动态端口的可见浏览器在 `899/900/1080/1418/375px` 视口核验：document、规则卡、表单、摘要和六组策略行均满足 `scrollWidth === clientWidth`，所有子字段位于行边界内；`900px` 下两个数字字段各约 `146px`，console warning/error 为 0。
+- 未重启、替换或修改实际运行在 `127.0.0.1:4610` 的 gateway；可见浏览器的深层网络事件读取被本地 URL 安全策略拒绝，不能把本轮描述为完整 request 级浏览器验收。
+
+## 2026-08-08 静态审计：管理面安全边界与文档真源漂移
+
+### 现象
+
+- README 指向的“项目真源”仍引用旧机器绝对路径、旧源码行号和早期默认行为，包括固定 token 列表、命中即 502、流式默认 strict、主动探针只覆盖 5.4/5.5。
+- 管理 UI/API 的当前部署前提没有完整写入用户文档：接口无认证、授权、Origin/CSRF 校验或 CSP，`listen_host` 又允许非 loopback。
+- `renderSuspiciousSamples()` 与 `renderProbeSamples()` 把多个请求/上游可控模型、路径、指纹字段直接拼进 `innerHTML`。
+- 历史导入允许受信任调用方提供 `source_paths`；export/import 没有完整 active job 并发配额；restore 的 copy、删 state/PID 和自关闭不是原子事务。
+
+### 根因
+
+- `gateway.mjs` 同时承载代理、管理 API、持久化、主动探针和内嵌 UI，跨层契约长期散落在 README、build、历史 plans/specs 与测试中。
+- 文档把“历史验证”“YAML trigger”“GitHub 远端状态”和“当前运行态”混在一起，源码插入后绝对行号持续漂移。
+- loopback 被当成了完整安全控制，但浏览器跨源写请求、DOM sink 和非 loopback 配置仍是独立风险。
+
+### 当前处理
+
+- 重写 `docs/superpowers/specs/2026-06-28-project-source-of-truth.md`，以 commit、相对路径和符号为事实锚点。
+- 补充 `.trellis/spec/backend/` 的代理、管理 API、生命周期契约，以及 `.trellis/spec/frontend/` 的管理台数据流/DOM 安全契约。
+- README/build 明确两类重试预算、管理面只限可信 loopback、202 仅表示 accepted、当前 workflow 文件与远端状态的区别。
+- 早期 `err.md` 条目仍作为带日期的历史证据保留，不把旧默认值批量改写成当前行为。
+
+### 未修复风险
+
+本次只更新 spec/docs，没有修改产品实现。以下仍是当前代码风险：
+
+1. 非 loopback、端口映射、反向代理、隧道或远程转发会暴露无认证管理控制面。
+2. 即使 loopback，服务端不校验 Origin/CSRF；跨源 `text/plain` JSON POST 可能执行 config、probe 或 restore。
+3. 两处 raw `innerHTML` sink 可接收请求/上游派生数据，且页面没有 CSP。
+4. `source_paths`、超长导出日期和并发后台 job 可能造成信息暴露或资源消耗。
+5. restore 在部分 I/O 失败时可能留下已恢复 Codex 配置与旧 state/PID 的中间态。
+
+### 验证与边界
+
+- 静态核对 `gateway.mjs`、`scripts/**`、现有 E2E、`config.example.json` 和 `.github/workflows/macos-smoke.yml`。
+- 2026-08-08 GitHub API 显示上游 workflow 为 `disabled_manually`；当前 fork 返回已注册 workflow 数为 0；YAML 本身仍声明 push/PR 且没有 `workflow_dispatch`。
+- 本轮没有启动真实 `127.0.0.1:4610`，没有运行 E2E，没有做真实浏览器 CSRF/XSS 复现，也没有读取真实 Codex 配置。
+- 后续修复必须在根 `test/` 增加 hostile model/fingerprint、Origin/text-plain POST、非 loopback、source_paths、job 配额和 restore 部分失败测试。
+
 ## 2026-07-06 Responses 流式安全续写不能透出截断轮输出
 
 ### 现象
@@ -848,7 +946,7 @@
    - 处理：新增 `launch-ui.ps1`
    - 结果：
      - 首次运行自动安装并打开 UI
-     - 再次运行自动复用 `state.json + config.json` 并重启 gateway
+     - 再次运行自动复用 `state.json + config.json` 并重启 gateway（这是当时的历史行为；当前实现配置等价且健康时为零写入、零重启）
      - 平时规则调整和恢复统一回到 UI 内完成
 
 11. UI 需要动态显示实时日志、`516` 次数和占比
@@ -1675,6 +1773,215 @@
      - fake upstream 为 termination 响应附加专用测试 header；fault preload 在 `copyHeadersToClient()` 阻塞 100ms，并断言响应仍为 200、阻塞真实发生、`client_headers_sent_at_ms <= client_first_write_at_ms`。
      - RED 精确复现 header 在 `1784095029696ms` 发送、首写却记录为 `1784095029596ms`；GREEN 后完整 gateway E2E 首轮通过并连续 3/3 稳定复跑。
      - 2026-07-15 install-restore、Windows launch、Unix launch、六个 JS syntax、三份 PowerShell AST、完整 diff check 与临时进程 0 残留全部通过。
+
+52. grid 的 auto minimum 会让宽内容撑开移动端整页，裸 `fr` 不能保证轨道可收缩
+   - 现象：
+     - 实时请求链接加入宽表格所在管理页后，375px 移动视口的整页宽度可被桌面表格撑到约 1280px；链接列表自身设置换行仍不能阻止页面横向溢出。
+   - 根因：
+     - `.grid` 使用裸 `1fr` / `1.1fr 0.9fr`。CSS Grid 轨道的默认 auto minimum 会继承子项的最小内容宽度，宽表格先撑开 grid track，再撑开页面；问题不在请求链接节点本身。
+   - 处理：
+     - 单列改为 `minmax(0, 1fr)`，双列改为 `minmax(0, 1.1fr) minmax(0, 0.9fr)`；请求链接 URL 同时保持 `min-width: 0` 和 `overflow-wrap: anywhere`。
+   - 防回归：
+     - `test/test-request-links.mjs` 断言两组 `minmax(0, ...)` 样式标记，并通过独立临时目录、动态端口或固定隔离端口运行。
+     - 独立可见浏览器验收（不由 Node 测试替代）在 375px 视口断言 `clientWidth=375`、`scrollWidth=375`，请求列表和 URL 节点无横向溢出；桌面视口同样保持 `clientWidth === scrollWidth`。
+     - 回归命令：`node .\test\test-request-links.mjs`；不得使用正在承载真实请求的 `4610`。
+
+53. 请求详情的 Token 口径必须区分总输入、缓存读取与缓存创建，正文格式化不能只覆盖普通 JSON
+   - 现象：
+     - Chat Completions 返回标准 `usage.prompt_tokens` 时，请求详情的缓存输入可见，但输入总量显示未知。
+     - 详情把 `cached_input_tokens` 与 input 并列展示却没有说明它是输入子集，容易被误解为已从输入扣除；上游提供缓存创建 usage 时也没有独立字段。
+     - SSE 返回正文的 `data: {...}` 保持单行，详情中的 `max` 推理强度被翻译为“最大”，Token 字段仍混用“令牌”。
+     - 一个合法 SSE 事件如果把 JSON 拆到多条连续的 `data:` 行，详情预览仍逐行显示原始片段，未能格式化完整 JSON。
+   - 根因：
+     - 输入指针只覆盖 Responses 的 `input_tokens`，遗漏 Chat Completions 的 `prompt_tokens`；缓存创建字段没有进入 sample、attempt 和外层汇总。
+     - 正文预览仅在服务端对完整 `application/json` 格式化，管理页没有对 SSE data JSON 做展示层处理。
+   - 处理：
+     - 输入解析同时支持 `input_tokens` 与 `prompt_tokens`；新增 `cache_creation_input_tokens` 独立提取、attempt 保存和外层累计，缓存读取/创建均不重复计入总 Token。
+     - 推理 Token 按上游 `reasoning_tokens` 展示并视为输出 Token 的子集；缺失 total 时只按 input + output 回退，后续无 usage 的 SSE 事件不得把 reasoning 再加一次。
+     - 详情明确显示“输入 Token（含缓存）”“缓存输入 Token（输入子集）”“缓存创建 Token”“推理 Token（上游 usage）”，推理强度保持英文枚举。
+     - 管理页只在 `pre.textContent` 写入前格式化普通 JSON 与 SSE `data:` JSON；按空行划分 SSE event，将同一 event 中连续的 `data:` 行用换行合并后再解析并缩进，解析失败或 `[DONE]` 回退原文，不改写管理 API 的正文数据。
+   - 防回归：
+     - `test/test-request-links.mjs` 使用 Chat usage、缓存创建、普通 JSON、SSE 和 `max` 夹具，先在 `prompt_tokens` 断言 RED，再实现后 GREEN。
+     - 同一测试补充单行与多行 SSE `data:` JSON 事件，确认 `event:`、格式化后的 `data:` 行和 `[DONE]` 均保留；多行事件先在旧逐行解析逻辑下稳定复现 RED。
+     - 测试继续使用动态端口，并校验 health `process_id` 属于本次 gateway 子进程；回归命令为 `node .\test\test-request-links.mjs`。
+   - 历史说明：后续 UI 展示口径经用户反馈调整，现行行为见第 58 条；本条保留当时决策，不作为当前 UI 契约。
+
+54. 502/503 上游不可用与通用 4xx/5xx 必须使用独立可选预算
+   - 现象：
+     - `503 {error.type=api_error,message=Service temporarily unavailable}` 与 `502 {error.type=upstream_error,message=Upstream service temporarily unavailable}` 需要统一归为上游不可用；通用 4xx/5xx 需要可配置重试，但不能改变 Capacity、429 的既有优先级。
+     - `Selected model is at capacity. Please try a different model.` 以及结构化 `server_overloaded` 失败仍需保持默认内部重新请求语义；本 gateway 只对 HTTP 响应正文中的 Capacity 文案做策略分类。
+   - 根因：
+     - 原分类器只有 Capacity 和 429，普通 502/503 直接旁路；所有可重试策略又共用 `guard_retry_attempts`，无法表达状态码策略的独立开关、次数和固定间隔。
+   - 处理：
+     - 分类顺序固定为 Capacity -> 指定上游不可用 -> 429 -> 通用 4xx -> 通用 5xx；新增 `upstream_unavailable_retry`、`http_4xx_retry`、`http_5xx_retry`，默认关闭，默认值为 `max_retries=3, interval_ms=1000`。
+     - 新三组策略各自维护追加 dispatch 计数，耗尽后原样透传最后一次上游响应；等待阶段复核总 deadline 和客户端断连。旧 reasoning/续写/Capacity/429/timeout 继续使用 `guard_retry_attempts`。
+     - Node 管理核心、Windows PowerShell 首次安装/复用、Unix wrapper 及 `config.example.json` 均补齐字段，旧配置缺字段时补默认且保留已有自定义值。
+   - 防回归：
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\scripts\test-install-restore.mjs`
+     - `node .\scripts\test-launch-ui.mjs`
+     - `node .\scripts\test-launch-ui-unix.mjs`
+     - 上述测试均使用临时目录和动态端口，未访问真实 `127.0.0.1:4610`。
+
+55. 请求三表必须以最终客户端 HTTP 判定成功，并在滚动上限内优先保留活跃条目
+   - 现象：
+     - 重试耗尽后原样透传 429 时，前端虽能把条目放进失败表，详情状态仍显示“已请求完毕”。
+     - 一个旧长请求后面出现 100 条已完成请求时，长请求会被滚动上限淘汰；较小 `limit` 也可能只返回最新终态，导致“正在请求”为空而当前并发大于 0。
+   - 根因：
+     - 后端只按 `final_action` 判断 failed，没有把最终客户端 HTTP 作为终态事实；存储淘汰和 API `slice(-limit)` 又只按 seq，不区分活跃与终态。
+   - 处理：
+     - 只有最终客户端 HTTP 2xx/3xx 且动作非失败时记录 `completed`，HTTP `>=400`、缺失状态或失败动作统一记录 `failed`。
+     - 100 条硬上限内优先淘汰最旧终态；API 在 `limit` 内先选择 `preparing/running`，再以最新终态补足并恢复 seq 顺序。
+   - 防回归：
+     - `test/test-request-links.mjs` 覆盖两次 429 后透传仍为 failed，以及旧长请求经过 100 条终态请求后在默认上限和 `limit=7` 下仍可见。
+     - 回归命令：`node .\test\test-request-links.mjs`；测试必须使用动态隔离端口并拒绝 `4610`。
+
+56. 状态策略的精确分类、预算样本和派发前断连必须按真实事实收口
+   - 现象：
+     - 指定上游不可用会把大小写或首尾空白不同的 `error.type/message` 也归入专属策略，抢先跳过通用 5xx。
+     - Windows 迁移脚本可写入超过 JavaScript 安全整数上限的 `max_retries`，随后 gateway 严格加载失败。
+     - Unix 迁移会把字符串 `"7.0"` / `"1e3"` 接受为整数，Windows 则回退默认，同一旧配置在不同平台产生不同策略。
+     - 独立 5xx 重试后再触发首 progress timeout 时，analytics 把外层 attempt index 误记成已使用的 guard 预算。
+     - 状态策略的固定等待完成后才捕获旧 attempt 的结束时间和日志上界，导致 `interval_ms` 被计入旧 attempt duration/TPS，并混入等待期间的并发日志。
+     - 客户端在请求体读取完成、但本地模型配置仍在读取时断连，上游实际收到 0 次请求，请求链接却出现 1 个 attempt，代理总数和 active 也会短暂增加。
+   - 根因：
+     - 502/503 正文分类在比较前执行了 `trim().toLowerCase()`；PowerShell 归一化只检查 `[long]` 与非负，没有对齐 `Number.isSafeInteger`。
+     - Node 生命周期归一化直接使用 `Number(value)`，比 PowerShell `[long]::TryParse` 和 gateway 配置校验更宽松。
+     - attempt 样本默认沿用总外层序号，真实派发后没有用当前 guard 状态覆盖 `retry_budget_used`。
+     - 状态策略先等待再构造 `pendingRetryDispatch`，把 retry 决策时间错误延后到等待结束。
+     - while 入口只保护状态策略 pending retry，初始请求和其它 retry 在 signal 已取消时仍调用已 aborted 的 `fetch()`，随后无条件登记 attempt 和指标。
+   - 处理：
+     - 指定 502/503 只按状态码、`error.type` 和文案的字面值精确匹配；近似值落入后续通用 5xx。
+     - PowerShell `max_retries` 迁移限制为 `0..9007199254740991`，非法子字段逐项回退默认并保留其它合法自定义值。
+     - Node 与 PowerShell 的数值字符串迁移统一只接受普通十进制整数形式；指数、小数和其它非规范形式逐字段回退默认。
+     - 每次真实派发并更新 guard 状态后同步写入样本预算；状态策略命中仍覆盖为该分类自己的独立预算。
+     - 状态策略在固定等待前捕获旧 attempt 的结束时间与日志上界；等待只存在于相邻 attempt 之间，不污染旧 attempt duration/TPS 和 evidence 范围。
+     - attempt 创建前和紧邻 fetch 前统一复核客户端断连；未派发初始请求只收口 `client_disconnected` 样本和请求链接，不增加代理总数、active、attempt、retry 或预算。
+   - 防回归：
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\test\test-pre-dispatch-client-disconnect.mjs`
+     - `node .\scripts\test-install-restore.mjs`
+     - 测试均使用独立临时目录和动态端口，不访问真实 `127.0.0.1:4610`。
+
+57. request-links HOLD 夹具必须允许 stop 提前到达，关键等待和 PASS 输出必须有真实终态
+   - 现象：
+     - HOLD stop 在浏览器夹具就绪前到达时会先返回 200，但当时释放回调仍为空；后续测试永远等待且无法进入 `finally`。
+     - 假上游未收到运行中或恢复轮请求时，两个 fixture Promise 没有超时；`PASS` 又在 HOLD 等待和资源清理前输出，可能出现文本成功但进程仍挂起。
+     - status/logs 管理路由只断言 HTTP 200，假上游的通用 200 fallback 可能掩盖路由误入代理链。
+   - 根因：
+     - stop 只尝试调用当下存在的 callback，没有保存 pending stop；关键 Promise、管理 fetch 和暂停响应缺少统一的有限等待与异常收口。
+     - PASS 表示主断言执行到某个中间位置，而不是 HOLD 释放和最终断言已经完成。
+   - 处理：
+     - stop 改为幂等闩锁；无论先于还是晚于 HOLD callback 到达，callback 安装时都会补执行释放。
+     - stop 控制地址改为假上游的动态隔离端口，不再经过被测 gateway，避免控制请求污染请求链接序号和三表断言。
+     - 管理 fetch、上游到达、恢复轮和长请求增加超时；暂停响应补 `aborted/error/close` 收口；status/logs 同时校验 `ok` 与关键 payload 结构。
+     - `PASS` 移到 HOLD 释放、最终响应断言完成之后；`READY` 继续表示可以开始可见浏览器验收。
+   - 防回归：
+     - 当前 Node 与 Node 18 分别执行 `node .\test\test-request-links.mjs` 并通过动态端口。
+     - HOLD 正常路径在 `READY` 后调用 stop，确认输出顺序为 `READY -> PASS`、退出码为 0、进程与临时目录均清理。
+     - HOLD 提前 stop 路径同时设置 `REQUEST_LINKS_TEST_HOLD=1` 与 `REQUEST_LINKS_TEST_STOP_BEFORE_READY=1`，在两个释放 callback 安装前经假上游动态控制端口调用 stop，确认后续仍输出 `READY -> PASS` 并清理资源；不得使用真实 `4610`。
+
+58. 请求三表的展示口径和列结构必须由同一渲染函数统一维护
+   - 现象：
+     - 列表把包含缓存的总输入直接显示为“输入”，同时又单列缓存输入，阅读时容易把缓存部分重复理解为新增输入。
+     - 缺失的缓存创建等 Token 字段仍显示 `-`，全部缺失时显示“未知”；客户端和上游状态码挤在一段斜杠文本中。
+     - 三张表的状态列位于请求前，URL 又位于 method/时间下方，表头文字没有在网格列内居中。
+   - 根因：
+     - UI 直接复用 API 的总输入字段，没有单独定义非缓存输入展示值；Token 摘要使用固定字符串模板，不能按字段存在性动态拼接。
+     - HTTP 列复用详情文本格式化函数，无法分别表达客户端和上游标签；桌面、1100px 与 620px 网格仍依赖旧 DOM 顺序。
+   - 处理：
+     - 管理 API 继续保留上游总输入事实，列表和详情仅在显示层使用 `max(0, input_tokens - cached_input_tokens)`；输入不存在时不伪造输入值。
+     - Token 摘要只拼接有效非负整数字段，缺失子字段不输出占位段，全部缺失时保留空网格位置且不显示标签或“未知”。
+     - 三张表共用“请求 / 状态 / 拦截 / 状态码 / 尝试 / Token 明细 / 输出速率 / 耗时”顺序；URL 在上，method/时间在下，表头居中。客户端和上游 HTTP 由 `textContent` 创建两个独立圆角标签。
+   - 防回归：
+     - `test/test-request-links.mjs` 先断言旧输入总量、固定 `-` 段、单 HTTP 文本和旧列顺序为 RED，再验证输入扣减、动态 Token 段、双标签、安全 DOM sink、三份相同表头和详情新文案。
+     - 回归与可见浏览器夹具都使用独立临时目录和动态隔离端口；不得访问或替换真实 `127.0.0.1:4610`。
+
+59. 请求表并发不能混用 status 的上游 attempt active 指标
+   - 现象：
+     - 请求表显示“正在请求 3 条”，标题旁却显示“当前并发 17”；实时 status 快照中的 active 路径包含长期未结束的 `/models` attempt，而当前 request-links 快照只有少量 active 外层请求。
+   - 根因：
+     - 三表按 request-links 的外层请求生命周期分组，“当前并发”却由独立 status 轮询写入 `active_proxy_request_count`。该指标按真实上游 attempt 维护，旁路请求没有默认超时，retry 等待也保留 active；两种统计层级和轮询时序都不同。
+   - 处理：
+     - `fillMetrics()` 不再写请求表并发；`renderRequestLinks()` 使用同一快照中 active 分组条数，同时更新“正在请求”和“当前并发”。status attempt 指标继续用于运行统计脚注，不改变底层统计恒等式。
+   - 防回归：
+     - `test/test-request-links.mjs` 先断言请求表并发必须由 `requestLinkGroups.active.entries.length` 写入为 RED，再验证旧 `activeProxyRequestCount` 写入路径已移除。
+     - 回归使用动态隔离端口并拒绝 `4610`；真实运行实例未经明确允许不得重启或替换。
+
+60. 请求详情轮询重建 DOM 时必须保留正文查看器滚动位置
+   - 现象：
+     - 用户在请求内容或返回内容中向下滚动后，页面约每 2 秒自动跳回查看器顶部，无法连续检查长 JSON 或 SSE 正文。
+     - 三张请求列表、详情字段和 attempt 明细的短状态值混用纯文本与斜杠拼接，难以快速区分成功、失败、等待和 Token 子项。
+   - 根因：
+     - `loadRequestLinks()` 在详情 dialog 打开时周期性刷新当前请求，`renderRequestLinkDetail()` 每次先清空详情容器再创建新的 `<pre>`；旧节点的 `scrollTop` / `scrollLeft` 随节点销毁而丢失。
+     - Token 和 HTTP 只在部分列表位置使用结构化 DOM，详情与 attempt 表仍把多个字段先拼成字符串，无法对每个值独立应用语义标签。
+   - 处理：
+     - 请求、返回和 attempt 滚动容器使用稳定角色键；同一详情重绘前捕获外层及子容器位置，全部新节点建立后按键恢复。首次打开另一条请求仍先进入 loading 并从顶部开始。
+     - 三张列表共用逐字段 Token 标签和纵向 HTTP 标签；详情与 attempt 复用安全 `textContent` 标签构造器，成功/失败/等待分别使用绿/红/黄语义，输出速率统一显示为 `t/s`。
+     - 普通 JSON 继续缩进格式化；即使响应缺少标准 `text/event-stream` 内容类型，只要正文具有 SSE `event:` / `data:` 结构，也格式化其中可解析的 `data:` JSON。
+   - 防回归：
+     - `node .\test\test-request-links.mjs`
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\test\test-pre-dispatch-client-disconnect.mjs`
+     - 测试使用独立临时目录和动态端口，并校验滚动恢复发生在具有相同稳定键的新建节点上；不得重启或替换真实 `127.0.0.1:4610`。
+
+61. 错误重试策略的 UI、分类器和预算必须只有一个一致真源
+   - 现象：
+     - 管理页已经开启 5xx 重试，但非固定英文正文的 HTTP 503 仍显示“未拦截”；Capacity/429 的旧动作下拉与新增开关同时存在，用户无法判断哪组配置生效。
+     - HTTP 200 JSON/SSE 中携带结构化 `error.message` 时，单看 4xx/5xx 状态策略无法覆盖；实际 Capacity 还可能表现为 `response.failed` 或兼容 `task_complete`，不能假定总是 HTTP 503 JSON。
+   - 根因：
+     - 属于跨层契约与隐式假设问题：分类器把 502/503 绑定到两段固定英文正文，Capacity/429 又保留旧动作模型并共用 guard 预算；UI、配置迁移、运行时分类和测试没有统一成同一张优先级表。
+     - 先只增加通用 4xx/5xx 开关仍不完整：固定正文匹配会抢占或漏掉 502/503，结构化 SSE/JSON 错误也没有最后兜底。
+   - 处理：
+     - 管理页收敛为 Capacity、HTTP 429、HTTP 502/503、其它 4xx、其它 5xx、`error.message` 六组；每组仅包含 `enabled`、`max_retries`、`interval_ms`，旧动作控件隐藏并只保留兼容读取。
+     - 分类顺序固定为 Capacity -> HTTP 429 -> HTTP 502/503 -> 其它 4xx -> 其它 5xx -> 结构化 `error.message`。非 Capacity 的 502/503 只按状态码；4xx 排除 429，5xx 排除 502/503。
+     - 六组分别使用独立预算，不消耗 `guard_retry_attempts`；耗尽后原样透传最后一次上游响应。`error.message` 只读取受支持 JSON/SSE 结构，已向客户端写出有效流式内容后禁止重放。
+     - 首次安装、Windows/Unix 复用迁移、配置 API、状态摘要、metrics 与 request-links 同步六组对象；旧 Capacity/429 动作只有在缺少新对象时才迁移。
+   - 防回归：
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\scripts\test-install-restore.mjs`
+     - `node .\scripts\test-launch-ui.mjs`
+     - `node .\scripts\test-launch-ui-unix.mjs`
+     - 可见 UI 验收必须使用独立临时目录和动态端口，断言正好六个 switch、旧动作下拉不可见、开关启用后数字输入可编辑、保存摘要更新且 console 无异常；未经允许不得重启或替换真实 `127.0.0.1:4610`。
+
+62. 六组策略的默认值、旧 502 终态和 Windows 迁移必须跨重启一致
+   - 现象：
+     - 有效稀疏配置完全省略新旧 Capacity/429 字段时，状态接口返回 `interval_ms=0`，HTTP 429 还继承 `guard_retry_attempts=5`，与声明默认的 `3/1000ms` 不同。
+     - 旧 API 保存 `return_502` 或 `retry_then_502` 后当前进程立即生效，但 gateway 重启后静默退化为透传或耗尽后透传。
+     - Windows 直接安装旧配置时，`guard_retry_attempts=3000000000` 在迁移六组对象前因 Int32 转换溢出而失败。
+   - 根因：
+     - runtime loader 只判断新对象是否存在，没有判断旧字段是否真实存在，导致“完全缺失”也进入 `interval_ms=0` 的旧迁移分支。
+     - 新对象加载后通过只能表达透传终态的简化映射覆盖旧动作，丢失了 502 耗尽语义。
+     - PowerShell install 使用 `[int]` 强制转换旧 guard 预算，而其它 Node/PowerShell 规范化路径按 JavaScript 安全整数处理。
+   - 处理：
+     - 新旧字段全部缺失时直接规范化为声明默认对象；只有检测到显式旧字段时才执行旧动作迁移。
+     - 新对象继续决定是否重试、次数和间隔，旧动作只决定耗尽后透传或返回 502；旧 API 写盘后重启保持完整终态语义，新 UI 保存仍归一为耗尽透传。
+     - Windows install 改用统一安全整数规范化，旧预算迁移不再受 Int32 限制。
+     - 管理页专项测试直接执行内嵌脚本相关函数，覆盖六个 switch、关闭禁用、嵌套 payload、服务端回填和摘要，不再只检查静态 ID。
+   - 防回归：
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\scripts\test-install-restore.mjs`
+     - 两项均使用独立临时目录和动态端口；测试后确认无临时 gateway 进程，真实 `127.0.0.1:4610` 保持不动。
+
+63. transport `fetch failed` 不得在单个 attempt 内隐藏固定物理补偿
+   - 现象：
+     - 即使“HTTP 502/503 上游不可用”策略已经关闭，普通代理首次出现 `TypeError("fetch failed")` 仍会立即再次请求上游；请求详情只显示一个 attempt，配置次数、间隔和开关均未控制这次重放。
+     - `POST /responses` 等请求可能已经到达上游，隐藏重放存在重复推理、重复副作用或重复计费风险；列表外旁路路径和主动探针也复用了同一行为。
+     - 删除隐藏补偿后，如果同时启用首 progress 超时且 transport 重试间隔大于首 progress 阈值，已经失败的 attempt 仍会被旧 timer 中断，客户端请求可能一直停在 `running/pending`。
+   - 根因：
+     - `fetchUpstreamWithRetry()` 在底层固定 `maxAttempts=2`，第二次真实 `fetch` 发生在策略分类、预算和 request-link/metrics attempt 之外。
+     - transport 没有 `Response`，不能伪造 HTTP 503 交给响应分类器，否则会错误增加 inspected 并伪造 `upstream_http_status`。
+     - transport `fetch` 结束后没有关闭该 attempt 的首 progress 窗口；timer 中断策略等待后，timeout handler 返回的 retry 意图未被 transport 分支继续派发，导致请求没有终态。
+   - 处理：
+     - 删除固定 helper，普通代理和主动探针的一次逻辑派发都只执行一次真实 `fetch`。
+     - 命中 `endpoints` 的 `TypeError("fetch failed")` 复用 `upstream_unavailable_retry.enabled/max_retries/interval_ms`；每次真实派发形成独立 attempt，transport attempt 归入 failed 且 `upstream_http_status=null`。
+     - 策略关闭、耗尽、路径不适用或重试间隔无法落在剩余 total deadline 内时，不再派发并返回稳定 `502/upstream_error/upstream_fetch_failed`。等待中客户端断连不得增加 retry 或伪造下一 attempt。
+     - transport attempt 结束时先按绝对时间复核 total/first-progress deadline；尚未超时时立即关闭该 attempt 的首 progress 窗口，并把 transport failure 标记贯穿 pending timeout、客户端断连和计数收口，避免误记 inspected 或误消耗 guard retry。
+   - 防回归：
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\test\test-request-links.mjs`
+     - `node --check .\gateway.mjs`
+     - 测试覆盖策略关闭、1 次/2 次配置重试、耗尽、列表外路径、固定间隔、等待中断连、deadline 拒绝派发、首 progress 窗口不得中断 transport 等待、attempt 详情和计数恒等式；全部使用动态端口，不接触真实 `127.0.0.1:4610`。
 
 ### 2026-06-26 实测证据
 

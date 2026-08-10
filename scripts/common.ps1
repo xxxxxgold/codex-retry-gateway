@@ -203,6 +203,67 @@ function Normalize-LatencyGuard {
   }
 }
 
+function Normalize-RetryPolicyCount {
+  param(
+    $Value,
+    [long]$DefaultValue = 3
+  )
+
+  $parsed = [long]0
+  $maxSafeInteger = [long]::Parse("9007199254740991")
+  if (
+    $null -ne $Value -and
+    [long]::TryParse(([string]$Value).Trim(), [ref]$parsed) -and
+    $parsed -ge 0 -and
+    $parsed -le $maxSafeInteger
+  ) {
+    return $parsed
+  }
+  return $DefaultValue
+}
+
+function Normalize-RetryPolicy {
+  param(
+    $Value,
+    [bool]$DefaultEnabled = $false,
+    [long]$DefaultMaxRetries = 3,
+    [long]$DefaultIntervalMs = 1000
+  )
+
+  $enabledValue = Get-OptionalPropertyValue -Object $Value -Name "enabled" -DefaultValue $DefaultEnabled
+  $enabled = if ($enabledValue -is [bool]) { [bool]$enabledValue } else { $DefaultEnabled }
+  return [pscustomobject][ordered]@{
+    enabled = $enabled
+    max_retries = Normalize-RetryPolicyCount `
+      -Value (Get-OptionalPropertyValue -Object $Value -Name "max_retries") `
+      -DefaultValue $DefaultMaxRetries
+    interval_ms = Normalize-LatencyGuardInteger `
+      -Value (Get-OptionalPropertyValue -Object $Value -Name "interval_ms") `
+      -DefaultValue $DefaultIntervalMs
+  }
+}
+
+function New-LegacyRetryPolicy {
+  param(
+    [string]$Action,
+    [long]$GuardRetryAttempts,
+    [bool]$DefaultEnabled = $false,
+    [long]$DefaultMaxRetries = 3,
+    [long]$DefaultIntervalMs = 1000
+  )
+
+  $enabled = $Action -eq "retry_then_pass_through" -or $Action -eq "retry_then_502"
+  return Normalize-RetryPolicy `
+    -Value ([pscustomobject][ordered]@{
+      enabled = $enabled
+      max_retries = $GuardRetryAttempts
+      interval_ms = 0
+    }) `
+    -DefaultEnabled $DefaultEnabled `
+    -DefaultMaxRetries $DefaultMaxRetries `
+    -DefaultIntervalMs $DefaultIntervalMs
+}
+
 function ConvertTo-CanonicalJsonNode {
   param($Value)
 

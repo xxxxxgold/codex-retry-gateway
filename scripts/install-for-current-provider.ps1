@@ -110,6 +110,31 @@ $legacyContinuationRuleMode = $existingInterceptRuleMode.Trim().ToLowerInvariant
 $existingStreamAction = [string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "stream_action")
 $retryUpstreamCapacityErrors = [bool](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "retry_upstream_capacity_errors" -DefaultValue $true)
 $legacyCapacityAction = if ($retryUpstreamCapacityErrors) { "retry_then_pass_through" } else { "pass_through" }
+$guardRetryAttempts = Normalize-RetryPolicyCount `
+  -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "guard_retry_attempts") `
+  -DefaultValue 5
+$capacityErrorAction = Normalize-UpstreamErrorAction -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "capacity_error_action") -DefaultValue $legacyCapacityAction
+$http429Action = Normalize-UpstreamErrorAction -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_429_action") -DefaultValue "pass_through"
+$hasCapacityRetry = $null -ne $existingGatewayConfig -and $null -ne $existingGatewayConfig.PSObject.Properties["capacity_retry"]
+$hasLegacyCapacityPolicy = $null -ne $existingGatewayConfig -and (
+  $null -ne $existingGatewayConfig.PSObject.Properties["capacity_error_action"] -or
+  $null -ne $existingGatewayConfig.PSObject.Properties["retry_upstream_capacity_errors"]
+)
+$capacityRetry = if ($hasCapacityRetry) {
+  Normalize-RetryPolicy -Value $existingGatewayConfig.capacity_retry -DefaultEnabled $true -DefaultMaxRetries 5
+} elseif ($hasLegacyCapacityPolicy) {
+  New-LegacyRetryPolicy -Action $capacityErrorAction -GuardRetryAttempts $guardRetryAttempts -DefaultEnabled $true -DefaultMaxRetries 5
+} else {
+  Normalize-RetryPolicy -Value $null -DefaultEnabled $true -DefaultMaxRetries 5
+}
+$hasHttp429Retry = $null -ne $existingGatewayConfig -and $null -ne $existingGatewayConfig.PSObject.Properties["http_429_retry"]
+$http429Retry = if ($hasHttp429Retry) {
+  Normalize-RetryPolicy -Value $existingGatewayConfig.http_429_retry
+} elseif ($null -ne $existingGatewayConfig -and $null -ne $existingGatewayConfig.PSObject.Properties["http_429_action"]) {
+  New-LegacyRetryPolicy -Action $http429Action -GuardRetryAttempts $guardRetryAttempts
+} else {
+  Normalize-RetryPolicy -Value $null
+}
 
 $gatewayConfig = [ordered]@{
   listen_host = $ListenHost
@@ -123,10 +148,16 @@ $gatewayConfig = [ordered]@{
   intercept_streaming = [bool](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "intercept_streaming" -DefaultValue $true)
   intercept_non_streaming = [bool](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "intercept_non_streaming" -DefaultValue $true)
   non_stream_status_code = [int](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "non_stream_status_code" -DefaultValue 502)
-  guard_retry_attempts = [int](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "guard_retry_attempts" -DefaultValue 5)
+  guard_retry_attempts = $guardRetryAttempts
   retry_upstream_capacity_errors = $retryUpstreamCapacityErrors
-  capacity_error_action = Normalize-UpstreamErrorAction -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "capacity_error_action") -DefaultValue $legacyCapacityAction
-  http_429_action = Normalize-UpstreamErrorAction -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_429_action") -DefaultValue "pass_through"
+  capacity_error_action = $capacityErrorAction
+  http_429_action = $http429Action
+  capacity_retry = $capacityRetry
+  http_429_retry = $http429Retry
+  upstream_unavailable_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "upstream_unavailable_retry")
+  http_4xx_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_4xx_retry")
+  http_5xx_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_5xx_retry")
+  error_message_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "error_message_retry")
   latency_guard = Normalize-LatencyGuard -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "latency_guard")
   stream_action = if ($legacyContinuationRuleMode) { "continuation_recovery" } elseif ([string]::IsNullOrWhiteSpace($existingStreamAction)) { "continuation_recovery" } else { $existingStreamAction }
   continuation_marker_text = if ([string]::IsNullOrWhiteSpace([string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "continuation_marker_text"))) { "Continue thinking..." } else { [string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "continuation_marker_text") }

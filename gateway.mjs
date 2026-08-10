@@ -16,6 +16,7 @@ const UI_PATH = `${ADMIN_BASE_PATH}/ui`;
 const STATUS_API_PATH = `${ADMIN_BASE_PATH}/api/status`;
 const CONFIG_API_PATH = `${ADMIN_BASE_PATH}/api/config`;
 const LOGS_API_PATH = `${ADMIN_BASE_PATH}/api/logs`;
+const REQUEST_LINKS_API_PATH = `${ADMIN_BASE_PATH}/api/request-links`;
 const REASONING_BEHAVIOR_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/reasoning`;
 const REASONING_BEHAVIOR_EXPORT_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/reasoning/export`;
 const HISTORICAL_IMPORT_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/imports`;
@@ -66,6 +67,11 @@ const CONTEXT_COMPACTION_MARKERS = [
 ];
 const UPSTREAM_CAPACITY_ERROR_MESSAGE =
   "Selected model is at capacity. Please try a different model.";
+const UPSTREAM_CAPACITY_ERROR_CODES = new Set([
+  "server_is_overloaded",
+  "slow_down",
+]);
+const CODEX_CAPACITY_ERROR_INFO = "server_overloaded";
 const UPSTREAM_ERROR_ACTION_PASS_THROUGH = "pass_through";
 const UPSTREAM_ERROR_ACTION_RETURN_502 = "return_502";
 const UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH = "retry_then_pass_through";
@@ -76,6 +82,38 @@ const UPSTREAM_ERROR_ACTIONS = new Set([
   UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH,
   UPSTREAM_ERROR_ACTION_RETRY_THEN_502,
 ]);
+const RETRY_POLICY_DEFAULT_MAX_RETRIES = 3;
+const RETRY_POLICY_DEFAULT_INTERVAL_MS = 1000;
+const DEFAULT_CAPACITY_RETRY = Object.freeze({
+  enabled: true,
+  max_retries: 5,
+  interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
+});
+const DEFAULT_HTTP_429_RETRY = Object.freeze({
+  enabled: false,
+  max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
+  interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
+});
+const DEFAULT_UPSTREAM_UNAVAILABLE_RETRY = Object.freeze({
+  enabled: false,
+  max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
+  interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
+});
+const DEFAULT_HTTP_4XX_RETRY = Object.freeze({
+  enabled: false,
+  max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
+  interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
+});
+const DEFAULT_HTTP_5XX_RETRY = Object.freeze({
+  enabled: false,
+  max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
+  interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
+});
+const DEFAULT_ERROR_MESSAGE_RETRY = Object.freeze({
+  enabled: false,
+  max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
+  interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
+});
 const FIRST_PROGRESS_ACTIONS = new Set([
   UPSTREAM_ERROR_ACTION_RETURN_502,
   UPSTREAM_ERROR_ACTION_RETRY_THEN_502,
@@ -116,6 +154,12 @@ const DEFAULT_CONFIG = {
   guard_retry_attempts: 5,
   capacity_error_action: UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH,
   http_429_action: UPSTREAM_ERROR_ACTION_PASS_THROUGH,
+  capacity_retry: { ...DEFAULT_CAPACITY_RETRY },
+  http_429_retry: { ...DEFAULT_HTTP_429_RETRY },
+  upstream_unavailable_retry: { ...DEFAULT_UPSTREAM_UNAVAILABLE_RETRY },
+  http_4xx_retry: { ...DEFAULT_HTTP_4XX_RETRY },
+  http_5xx_retry: { ...DEFAULT_HTTP_5XX_RETRY },
+  error_message_retry: { ...DEFAULT_ERROR_MESSAGE_RETRY },
   latency_guard: {
     enabled: false,
     first_progress_timeout_ms: 0,
@@ -157,7 +201,29 @@ const DEFAULT_CONFIG = {
 
 const INPUT_TOKEN_POINTERS = [
   "/usage/input_tokens",
+  "/usage/prompt_tokens",
   "/response/usage/input_tokens",
+  "/response/usage/prompt_tokens",
+];
+const CACHED_INPUT_TOKEN_POINTERS = [
+  "/usage/input_tokens_details/cached_tokens",
+  "/usage/prompt_tokens_details/cached_tokens",
+  "/response/usage/input_tokens_details/cached_tokens",
+  "/response/usage/prompt_tokens_details/cached_tokens",
+];
+const CACHE_CREATION_INPUT_TOKEN_POINTERS = [
+  "/usage/cache_creation_input_tokens",
+  "/usage/cache_creation_tokens",
+  "/usage/input_tokens_details/cache_creation_input_tokens",
+  "/usage/input_tokens_details/cache_creation_tokens",
+  "/usage/prompt_tokens_details/cache_creation_input_tokens",
+  "/usage/prompt_tokens_details/cache_creation_tokens",
+  "/response/usage/cache_creation_input_tokens",
+  "/response/usage/cache_creation_tokens",
+  "/response/usage/input_tokens_details/cache_creation_input_tokens",
+  "/response/usage/input_tokens_details/cache_creation_tokens",
+  "/response/usage/prompt_tokens_details/cache_creation_input_tokens",
+  "/response/usage/prompt_tokens_details/cache_creation_tokens",
 ];
 const OUTPUT_TOKEN_POINTERS = [
   "/usage/output_tokens",
@@ -185,6 +251,21 @@ const TRACKED_LOCAL_MODEL_FAMILIES = new Set([
 const SUSPICIOUS_SAMPLE_LIMIT = 50;
 const SUSPICIOUS_SAMPLE_EVIDENCE_LIMIT = 6;
 const LOG_ENTRY_LIMIT = 2000;
+const REQUEST_LINK_ENTRY_LIMIT = 100;
+const REQUEST_LINK_ATTEMPT_LIMIT = 25;
+const REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES = 64 * 1024;
+const SENSITIVE_QUERY_PARAM_TOKENS = new Set([
+  "auth",
+  "authorization",
+  "bearer",
+  "credential",
+  "password",
+  "passwd",
+  "secret",
+  "sig",
+  "signature",
+  "token",
+]);
 const LONG_CONTEXT_PROBE_FILLER_UNIT = " a";
 const LONG_CONTEXT_PROBE_SEED_UNIT_COUNT = 8192;
 const LONG_CONTEXT_PROBE_TOKEN_TOLERANCE = 1024;
@@ -314,6 +395,26 @@ function extractReasoningTokens(payload) {
 
 function extractInputTokens(payload) {
   for (const pointer of INPUT_TOKEN_POINTERS) {
+    const raw = jsonPointerGet(payload, pointer);
+    if (Number.isInteger(raw)) {
+      return raw;
+    }
+  }
+  return null;
+}
+
+function extractCachedInputTokens(payload) {
+  for (const pointer of CACHED_INPUT_TOKEN_POINTERS) {
+    const raw = jsonPointerGet(payload, pointer);
+    if (Number.isInteger(raw)) {
+      return raw;
+    }
+  }
+  return null;
+}
+
+function extractCacheCreationInputTokens(payload) {
+  for (const pointer of CACHE_CREATION_INPUT_TOKEN_POINTERS) {
     const raw = jsonPointerGet(payload, pointer);
     if (Number.isInteger(raw)) {
       return raw;
@@ -878,6 +979,101 @@ function normalizeLatencyGuardInteger(value, fallback, fieldName) {
     throw new Error(`${fieldName} 必须是 0-${MAX_TIMER_DELAY_MS} 的整数`);
   }
   return parsed;
+}
+
+function normalizeRetryPolicyCount(value, fallback, fieldName) {
+  if (value === undefined || value === null || `${value}`.trim() === "") {
+    return fallback;
+  }
+  const text = `${value}`.trim();
+  const parsed = Number.parseInt(text, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || String(parsed) !== text) {
+    throw new Error(`${fieldName} 必须是大于等于 0 的整数`);
+  }
+  return parsed;
+}
+
+function normalizeRetryPolicyConfig(input, fallback, fieldName) {
+  if (input !== undefined && input !== null && (typeof input !== "object" || Array.isArray(input))) {
+    throw new Error(`${fieldName} 必须是对象`);
+  }
+  const source = input || {};
+  const defaults = fallback || {
+    enabled: false,
+    max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
+    interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
+  };
+  const enabled = source.enabled === undefined ? Boolean(defaults.enabled) : source.enabled;
+  if (typeof enabled !== "boolean") {
+    throw new Error(`${fieldName}.enabled 必须是布尔值`);
+  }
+  return {
+    enabled,
+    max_retries: normalizeRetryPolicyCount(
+      source.max_retries,
+      defaults.max_retries,
+      `${fieldName}.max_retries`,
+    ),
+    interval_ms: normalizeLatencyGuardInteger(
+      source.interval_ms,
+      defaults.interval_ms,
+      `${fieldName}.interval_ms`,
+    ),
+  };
+}
+
+function normalizeRetryPolicyPatch(input, current, fallback, fieldName) {
+  if (input === undefined) {
+    return normalizeRetryPolicyConfig(current, fallback, fieldName);
+  }
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error(`${fieldName} 必须是对象`);
+  }
+  return normalizeRetryPolicyConfig(
+    {
+      ...(current || fallback),
+      ...input,
+    },
+    fallback,
+    fieldName,
+  );
+}
+
+function buildLegacyRetryPolicy(action, maxRetries, fallback, fieldName) {
+  const normalizedAction = normalizeUpstreamErrorAction(
+    action,
+    UPSTREAM_ERROR_ACTION_PASS_THROUGH,
+  );
+  return normalizeRetryPolicyConfig(
+    {
+      enabled: actionRequestsRetry(normalizedAction),
+      max_retries: maxRetries,
+      interval_ms: 0,
+    },
+    fallback,
+    fieldName,
+  );
+}
+
+function retryPolicyToLegacyAction(
+  retryPolicy,
+  exhaustionAction = UPSTREAM_ERROR_ACTION_PASS_THROUGH,
+) {
+  const retriesEnabled = retryPolicy?.enabled && Number(retryPolicy.max_retries || 0) > 0;
+  const exhaustsTo502 = actionExhaustsTo502(
+    normalizeUpstreamErrorAction(
+      exhaustionAction,
+      UPSTREAM_ERROR_ACTION_PASS_THROUGH,
+    ),
+  );
+  if (retriesEnabled) {
+    return exhaustsTo502
+      ? UPSTREAM_ERROR_ACTION_RETRY_THEN_502
+      : UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH;
+  }
+  return exhaustsTo502
+    ? UPSTREAM_ERROR_ACTION_RETURN_502
+    : UPSTREAM_ERROR_ACTION_PASS_THROUGH;
 }
 
 function normalizeLatencyGuardConfig(input, fallback = DEFAULT_CONFIG.latency_guard) {
@@ -1639,10 +1835,17 @@ function buildRequestPayloadExcerpt(bodyBuffer) {
 }
 
 function buildFailureSummary(error, responsePayload = null) {
-  if (responsePayload?.error && typeof responsePayload.error === "object") {
-    const errorType = normalizeNonEmptyString(responsePayload.error.type);
-    const errorCode = normalizeNonEmptyString(responsePayload.error.code);
-    const errorMessage = normalizeNonEmptyString(responsePayload.error.message);
+  const responseError = responsePayload?.error && typeof responsePayload.error === "object"
+    ? responsePayload.error
+    : responsePayload?.response?.error && typeof responsePayload.response.error === "object"
+      ? responsePayload.response.error
+      : responsePayload?.type === "error" && typeof responsePayload === "object"
+        ? responsePayload
+        : null;
+  if (responseError) {
+    const errorType = normalizeNonEmptyString(responseError.type);
+    const errorCode = normalizeNonEmptyString(responseError.code);
+    const errorMessage = normalizeNonEmptyString(responseError.message);
     if (errorType || errorCode || errorMessage) {
       return {
         type: errorType,
@@ -1673,18 +1876,116 @@ function responsePayloadIncludesText(payload, bodyBuffer, predicate) {
   return parts.some((part) => predicate(String(part).toLowerCase()));
 }
 
-function isUpstreamCapacityErrorResponse(upstreamResponse, parsedPayload, bodyBuffer) {
-  if (!upstreamResponse || upstreamResponse.status < 400) {
+function normalizeUpstreamErrorDiscriminator(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function payloadHasUpstreamCapacityErrorCode(payload) {
+  if (!payload || typeof payload !== "object") {
     return false;
   }
+  const errorCodes = [
+    payload?.error?.code,
+    payload?.response?.error?.code,
+    payload?.type === "error" ? payload?.code : null,
+  ];
+  if (
+    errorCodes.some((code) =>
+      typeof code === "string" && UPSTREAM_CAPACITY_ERROR_CODES.has(code),
+    )
+  ) {
+    return true;
+  }
+  return payload?.error?.codex_error_info === CODEX_CAPACITY_ERROR_INFO;
+}
+
+function payloadIncludesUpstreamCapacityMessage(payload) {
   const exactMessage = UPSTREAM_CAPACITY_ERROR_MESSAGE.toLowerCase();
-  return responsePayloadIncludesText(parsedPayload, bodyBuffer, (text) =>
+  return responsePayloadIncludesText(payload, null, (text) =>
     text.includes(exactMessage) ||
     (
       text.includes("selected model is at capacity") &&
       text.includes("try a different model")
     ),
   );
+}
+
+function isUpstreamCapacitySsePayload(payload) {
+  const eventType = normalizeUpstreamErrorDiscriminator(payload?.type);
+  if (!["response.failed", "error", "task_complete"].includes(eventType)) {
+    return false;
+  }
+  return payloadHasUpstreamCapacityErrorCode(payload) ||
+    payloadIncludesUpstreamCapacityMessage(payload);
+}
+
+function isUpstreamCapacityErrorResponse(upstreamResponse, parsedPayload, bodyBuffer) {
+  if (!upstreamResponse) {
+    return false;
+  }
+  const payload = parsedPayload || parseJsonSafely(bodyBuffer);
+  if (isUpstreamCapacitySsePayload(payload) || payloadHasUpstreamCapacityErrorCode(payload)) {
+    return true;
+  }
+  return upstreamResponse.status >= 400 && (
+    payloadIncludesUpstreamCapacityMessage(payload) ||
+    responsePayloadIncludesText(null, bodyBuffer, (text) => {
+      const exactMessage = UPSTREAM_CAPACITY_ERROR_MESSAGE.toLowerCase();
+      return text.includes(exactMessage) ||
+        (
+          text.includes("selected model is at capacity") &&
+          text.includes("try a different model")
+        );
+    })
+  );
+}
+
+function isUpstreamUnavailableErrorResponse(upstreamResponse) {
+  const status = upstreamResponse?.status;
+  return status === 502 || status === 503;
+}
+
+function extractPayloadErrorMessage(payload) {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  for (const value of [
+    payload?.error?.message,
+    payload?.response?.error?.message,
+  ]) {
+    const message = normalizeNonEmptyString(value);
+    if (message) {
+      return message;
+    }
+  }
+  return null;
+}
+
+function isStructuredErrorMessageSsePayload(payload) {
+  const eventType = normalizeUpstreamErrorDiscriminator(payload?.type);
+  return ["response.failed", "error", "task_complete"].includes(eventType) &&
+    Boolean(extractPayloadErrorMessage(payload));
+}
+
+function buildStatusRetryPolicy(config, configKey, trigger, reasonHeader, errorCode, message) {
+  const retryConfig = normalizeRetryPolicyConfig(
+    config?.[configKey],
+    DEFAULT_CONFIG[configKey],
+    configKey,
+  );
+  const retryEnabled = retryConfig.enabled && retryConfig.max_retries > 0;
+  return {
+    trigger,
+    action: retryEnabled
+      ? UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH
+      : UPSTREAM_ERROR_ACTION_PASS_THROUGH,
+    reasonHeader,
+    errorCode,
+    message,
+    retry_budget: "dedicated",
+    max_retries: retryConfig.max_retries,
+    retry_interval_ms: retryConfig.interval_ms,
+  };
 }
 
 function markReasoningSampleFirstChunk(sample, timestampMs = Date.now()) {
@@ -1764,30 +2065,91 @@ function payloadHasMeaningfulProgress(payload) {
 
 function classifyUpstreamErrorPolicy(config, upstreamResponse, parsedPayload, bodyBuffer) {
   if (isUpstreamCapacityErrorResponse(upstreamResponse, parsedPayload, bodyBuffer)) {
-    return {
-      trigger: "capacity",
-      action: normalizeUpstreamErrorAction(
-        config?.capacity_error_action,
-        DEFAULT_CONFIG.capacity_error_action,
-      ),
-      reasonHeader: "upstream-capacity",
-      errorCode: "upstream_capacity_policy_triggered",
-      message: "上游模型容量不足，gateway 已按 Capacity 策略终止本次请求。",
-    };
+    const policy = buildStatusRetryPolicy(
+      config,
+      "capacity_retry",
+      "capacity",
+      "upstream-capacity",
+      "upstream_capacity_policy_triggered",
+      "上游模型容量不足，gateway 已按 Capacity 策略处理。",
+    );
+    policy.action = normalizeUpstreamErrorAction(
+      config?.capacity_error_action,
+      policy.action,
+    );
+    return policy;
   }
   if (upstreamResponse?.status === 429) {
-    return {
-      trigger: "http_429",
-      action: normalizeUpstreamErrorAction(
-        config?.http_429_action,
-        DEFAULT_CONFIG.http_429_action,
-      ),
-      reasonHeader: "upstream-rate-limited",
-      errorCode: "upstream_rate_limit_policy_triggered",
-      message: "上游返回 HTTP 429，gateway 已按限流策略终止本次请求。",
-    };
+    const policy = buildStatusRetryPolicy(
+      config,
+      "http_429_retry",
+      "http_429",
+      "upstream-rate-limited",
+      "upstream_rate_limit_policy_triggered",
+      "上游返回 HTTP 429，gateway 已按限流策略处理。",
+    );
+    policy.action = normalizeUpstreamErrorAction(
+      config?.http_429_action,
+      policy.action,
+    );
+    return policy;
+  }
+  if (isUpstreamUnavailableErrorResponse(upstreamResponse)) {
+    return buildStatusRetryPolicy(
+      config,
+      "upstream_unavailable_retry",
+      "upstream_unavailable",
+      "upstream-unavailable",
+      "upstream_unavailable_policy_triggered",
+      "上游服务暂时不可用，gateway 已按上游不可用策略处理。",
+    );
+  }
+  if (upstreamResponse?.status >= 400 && upstreamResponse.status < 500) {
+    return buildStatusRetryPolicy(
+      config,
+      "http_4xx_retry",
+      "http_4xx",
+      "upstream-4xx",
+      "upstream_4xx_policy_triggered",
+      "上游返回 4xx 状态码，gateway 已按 4xx 策略处理。",
+    );
+  }
+  if (upstreamResponse?.status >= 500 && upstreamResponse.status < 600) {
+    return buildStatusRetryPolicy(
+      config,
+      "http_5xx_retry",
+      "http_5xx",
+      "upstream-5xx",
+      "upstream_5xx_policy_triggered",
+      "上游返回 5xx 状态码，gateway 已按 5xx 策略处理。",
+    );
+  }
+  if (extractPayloadErrorMessage(parsedPayload || parseJsonSafely(bodyBuffer))) {
+    return buildStatusRetryPolicy(
+      config,
+      "error_message_retry",
+      "error_message",
+      "upstream-error-message",
+      "upstream_error_message_policy_triggered",
+      "上游返回结构化 error.message，gateway 已按兜底策略处理。",
+    );
   }
   return null;
+}
+
+function buildTransportUpstreamUnavailablePolicy(config) {
+  const policy = buildStatusRetryPolicy(
+    config,
+    "upstream_unavailable_retry",
+    "upstream_unavailable",
+    "upstream-unavailable",
+    "upstream_unavailable_policy_triggered",
+    "上游服务暂时不可用，gateway 已按上游不可用策略处理。",
+  );
+  policy.action = actionRequestsRetry(policy.action)
+    ? UPSTREAM_ERROR_ACTION_RETRY_THEN_502
+    : UPSTREAM_ERROR_ACTION_RETURN_502;
+  return policy;
 }
 
 function actionRequestsRetry(action) {
@@ -1802,6 +2164,32 @@ function actionExhaustsTo502(action) {
     action === UPSTREAM_ERROR_ACTION_RETURN_502 ||
     action === UPSTREAM_ERROR_ACTION_RETRY_THEN_502
   );
+}
+
+function getUpstreamPolicyRetryState(policy, requestTracking) {
+  if (policy?.retry_budget === "dedicated") {
+    const used = Number(requestTracking?.upstream_policy_retry_attempts?.[policy.trigger] || 0);
+    const maxRetries = Math.max(0, Number(policy.max_retries || 0));
+    return {
+      used,
+      remaining: Math.max(0, maxRetries - used),
+    };
+  }
+  return {
+    used: Number(requestTracking?.guardRetryAttemptsUsed || 0),
+    remaining: Math.max(0, Number(requestTracking?.guardRetryRemaining || 0)),
+  };
+}
+
+function getUpstreamPolicyLogPrefix(trigger) {
+  return {
+    capacity: "upstream-capacity",
+    http_429: "upstream-429",
+    upstream_unavailable: "upstream-unavailable",
+    http_4xx: "upstream-4xx",
+    http_5xx: "upstream-5xx",
+    error_message: "upstream-error-message",
+  }[trigger] || "upstream-policy";
 }
 
 function parseRetryAfterMs(rawValue, nowMs = Date.now()) {
@@ -1821,6 +2209,15 @@ function parseRetryAfterMs(rawValue, nowMs = Date.now()) {
 }
 
 function resolveUpstreamPolicyRetryDelay(policy, upstreamResponse, attemptIndex) {
+  if (policy?.retry_budget === "dedicated") {
+    const retryDelayMs = Math.max(0, Number(policy.retry_interval_ms || 0));
+    return {
+      retryAfterRaw: null,
+      retryAfterMs: null,
+      retryDelayMs,
+      delayAllowed: retryDelayMs <= MAX_TIMER_DELAY_MS,
+    };
+  }
   if (upstreamResponse?.status !== 429) {
     return {
       retryAfterRaw: null,
@@ -1849,15 +2246,16 @@ function resolveUpstreamPolicyRetryDelay(policy, upstreamResponse, attemptIndex)
 }
 
 function buildUpstreamPolicyErrorBody(policy, requestTracking) {
+  const retryState = getUpstreamPolicyRetryState(policy, requestTracking);
   return JSON.stringify({
     error: {
       type: "codex_retry_gateway_upstream_policy_error",
       code: policy.errorCode,
       message: policy.message,
     },
-    retry_attempt_index: requestTracking?.guardRetryAttemptsUsed ?? 0,
-    retry_attempts_used: requestTracking?.guardRetryAttemptsUsed ?? 0,
-    retry_attempts_remaining: requestTracking?.guardRetryRemaining ?? 0,
+    retry_attempt_index: retryState.used,
+    retry_attempts_used: retryState.used,
+    retry_attempts_remaining: retryState.remaining,
   });
 }
 
@@ -2093,6 +2491,7 @@ function handleAttemptLatencyTimeout({
   errorPayload = null,
   blockedResponseAlreadyRecorded = false,
   modelInsightsAlreadyFinalized = false,
+  transportFailure = false,
 }) {
   const phase = latencyGuard.timeoutPhase;
   const limitMs = latencyGuard.timeoutLimitMs;
@@ -2117,14 +2516,18 @@ function handleAttemptLatencyTimeout({
   reasoningSample.retry_delay_ms = canRetry ? 0 : null;
   reasoningSample.retry_budget_remaining = requestTracking?.guardRetryRemaining ?? 0;
   reasoningSample.upstream_http_status = upstreamStatus;
-  recordInspectedResponseForSample(
-    monitor,
-    reasoningSample,
-    null,
-    false,
-    reasoningSample.is_streaming ? "stream" : "non-stream",
-  );
-  setRequestTrackingOutcome(requestTracking, "inspected");
+  if (transportFailure) {
+    recordFailedProxyRequestForSample(monitor, requestTracking, reasoningSample);
+  } else {
+    recordInspectedResponseForSample(
+      monitor,
+      reasoningSample,
+      null,
+      false,
+      reasoningSample.is_streaming ? "stream" : "non-stream",
+    );
+    setRequestTrackingOutcome(requestTracking, "inspected");
+  }
   if (!modelInsightsAlreadyFinalized) {
     finalizeModelInsights(monitor, pathname, modelContext, errorPayload);
   }
@@ -2254,6 +2657,8 @@ function buildReasoningBehaviorAttemptSample(runtime, requestTracking, attemptIn
     timeout_limit_ms: null,
     timeout_response_control_lost: false,
     input_tokens: null,
+    cached_input_tokens: null,
+    cache_creation_input_tokens: null,
     reasoning_tokens: null,
     output_tokens: null,
     total_tokens: null,
@@ -2298,11 +2703,19 @@ function applyModelContextToReasoningSample(sample, modelContext) {
 
 function applyParsedUsageToReasoningSample(sample, parsed) {
   const inputTokens = extractInputTokens(parsed);
+  const cachedInputTokens = extractCachedInputTokens(parsed);
+  const cacheCreationInputTokens = extractCacheCreationInputTokens(parsed);
   const reasoningTokens = extractReasoningTokens(parsed);
   const outputTokens = extractOutputTokens(parsed);
   const totalTokens = extractTotalTokens(parsed);
   if (Number.isInteger(inputTokens)) {
     sample.input_tokens = inputTokens;
+  }
+  if (Number.isInteger(cachedInputTokens)) {
+    sample.cached_input_tokens = cachedInputTokens;
+  }
+  if (Number.isInteger(cacheCreationInputTokens)) {
+    sample.cache_creation_input_tokens = cacheCreationInputTokens;
   }
   if (Number.isInteger(reasoningTokens)) {
     sample.reasoning_tokens = reasoningTokens;
@@ -2315,7 +2728,6 @@ function applyParsedUsageToReasoningSample(sample, parsed) {
   } else {
     const computedTotal =
       Number(sample.input_tokens || 0) +
-      Number(sample.reasoning_tokens || 0) +
       Number(sample.output_tokens || 0);
     sample.total_tokens = computedTotal > 0 ? computedTotal : null;
   }
@@ -3104,6 +3516,7 @@ function scheduleReasoningBehaviorFlush(runtime, dateKey) {
 
 function recordReasoningBehaviorSample(runtime, sample) {
   const normalizedSample = clonePlainSample(sample);
+  syncRequestLinkFromReasoningSample(runtime.monitor, normalizedSample);
   runtime.reasoningBehavior.recent_samples.unshift(normalizedSample);
   if (runtime.reasoningBehavior.recent_samples.length > REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT) {
     runtime.reasoningBehavior.recent_samples.length = REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT;
@@ -4428,6 +4841,9 @@ function createMonitor() {
     started_at: new Date().toISOString(),
     next_log_seq: 1,
     log_entries: [],
+    next_request_link_seq: 1,
+    request_link_entries: [],
+    request_link_entries_by_gateway_request_id: new Map(),
     total_proxy_request_count: 0,
     inspected_response_count: 0,
     bypassed_proxy_request_count: 0,
@@ -4451,6 +4867,22 @@ function createMonitor() {
     http_429_retry_count: 0,
     http_429_pass_through_count: 0,
     http_429_return_502_count: 0,
+    upstream_unavailable_trigger_count: 0,
+    upstream_unavailable_retry_count: 0,
+    upstream_unavailable_pass_through_count: 0,
+    upstream_unavailable_return_502_count: 0,
+    http_4xx_trigger_count: 0,
+    http_4xx_retry_count: 0,
+    http_4xx_pass_through_count: 0,
+    http_4xx_return_502_count: 0,
+    http_5xx_trigger_count: 0,
+    http_5xx_retry_count: 0,
+    http_5xx_pass_through_count: 0,
+    http_5xx_return_502_count: 0,
+    error_message_trigger_count: 0,
+    error_message_retry_count: 0,
+    error_message_pass_through_count: 0,
+    error_message_return_502_count: 0,
     first_progress_timeout_count: 0,
     total_timeout_count: 0,
     timeout_retry_count: 0,
@@ -4571,6 +5003,7 @@ function recordInspectedResponse(monitor, reasoning, matched, streamKind = null)
 }
 
 const inspectedReasoningSamples = new WeakSet();
+const failedReasoningSamples = new WeakSet();
 
 function recordInspectedResponseForSample(
   monitor,
@@ -4590,6 +5023,20 @@ function recordInspectedResponseForSample(
   return true;
 }
 
+function recordFailedProxyRequestForSample(monitor, requestTracking, sample) {
+  if (
+    !sample ||
+    inspectedReasoningSamples.has(sample) ||
+    failedReasoningSamples.has(sample)
+  ) {
+    return false;
+  }
+  failedReasoningSamples.add(sample);
+  monitor.failed_proxy_request_count += 1;
+  setRequestTrackingOutcome(requestTracking, "failed");
+  return true;
+}
+
 function recordBlockedResponse(monitor, streamKind) {
   monitor.blocked_response_count += 1;
   if (streamKind === "stream") {
@@ -4600,12 +5047,32 @@ function recordBlockedResponse(monitor, streamKind) {
 }
 
 function recordUpstreamPolicyTrigger(monitor, trigger) {
-  const prefix = trigger === "capacity" ? "capacity" : "http_429";
+  const prefix = {
+    capacity: "capacity",
+    http_429: "http_429",
+    upstream_unavailable: "upstream_unavailable",
+    http_4xx: "http_4xx",
+    http_5xx: "http_5xx",
+    error_message: "error_message",
+  }[trigger];
+  if (!prefix || !Number.isFinite(monitor[`${prefix}_trigger_count`])) {
+    return;
+  }
   monitor[`${prefix}_trigger_count`] += 1;
 }
 
 function recordUpstreamPolicyOutcome(monitor, trigger, outcome) {
-  const prefix = trigger === "capacity" ? "capacity" : "http_429";
+  const prefix = {
+    capacity: "capacity",
+    http_429: "http_429",
+    upstream_unavailable: "upstream_unavailable",
+    http_4xx: "http_4xx",
+    http_5xx: "http_5xx",
+    error_message: "error_message",
+  }[trigger];
+  if (!prefix) {
+    return;
+  }
   if (outcome === "retry") {
     monitor[`${prefix}_retry_count`] += 1;
   } else if (outcome === "pass_through") {
@@ -4931,6 +5398,22 @@ function buildMetricsSnapshot(monitor) {
     http_429_retry_count: monitor.http_429_retry_count,
     http_429_pass_through_count: monitor.http_429_pass_through_count,
     http_429_return_502_count: monitor.http_429_return_502_count,
+    upstream_unavailable_trigger_count: monitor.upstream_unavailable_trigger_count,
+    upstream_unavailable_retry_count: monitor.upstream_unavailable_retry_count,
+    upstream_unavailable_pass_through_count: monitor.upstream_unavailable_pass_through_count,
+    upstream_unavailable_return_502_count: monitor.upstream_unavailable_return_502_count,
+    http_4xx_trigger_count: monitor.http_4xx_trigger_count,
+    http_4xx_retry_count: monitor.http_4xx_retry_count,
+    http_4xx_pass_through_count: monitor.http_4xx_pass_through_count,
+    http_4xx_return_502_count: monitor.http_4xx_return_502_count,
+    http_5xx_trigger_count: monitor.http_5xx_trigger_count,
+    http_5xx_retry_count: monitor.http_5xx_retry_count,
+    http_5xx_pass_through_count: monitor.http_5xx_pass_through_count,
+    http_5xx_return_502_count: monitor.http_5xx_return_502_count,
+    error_message_trigger_count: monitor.error_message_trigger_count,
+    error_message_retry_count: monitor.error_message_retry_count,
+    error_message_pass_through_count: monitor.error_message_pass_through_count,
+    error_message_return_502_count: monitor.error_message_return_502_count,
     first_progress_timeout_count: monitor.first_progress_timeout_count,
     total_timeout_count: monitor.total_timeout_count,
     timeout_retry_count: monitor.timeout_retry_count,
@@ -5187,6 +5670,80 @@ async function loadConfig(configPath) {
     loaded.http_429_action,
     DEFAULT_CONFIG.http_429_action,
   );
+  const hasCapacityRetry = loaded.capacity_retry !== undefined;
+  const hasLegacyCapacityPolicy =
+    loaded.capacity_error_action !== undefined ||
+    loaded.retry_upstream_capacity_errors !== undefined;
+  config.capacity_retry = hasCapacityRetry
+    ? normalizeRetryPolicyConfig(
+        loaded.capacity_retry,
+        DEFAULT_CONFIG.capacity_retry,
+        "capacity_retry",
+      )
+    : hasLegacyCapacityPolicy
+      ? buildLegacyRetryPolicy(
+          config.capacity_error_action,
+          config.guard_retry_attempts,
+          DEFAULT_CONFIG.capacity_retry,
+          "capacity_retry",
+        )
+      : normalizeRetryPolicyConfig(
+          undefined,
+          DEFAULT_CONFIG.capacity_retry,
+          "capacity_retry",
+        );
+  if (hasCapacityRetry) {
+    config.capacity_error_action = retryPolicyToLegacyAction(
+      config.capacity_retry,
+      config.capacity_error_action,
+    );
+  }
+  const hasHttp429Retry = loaded.http_429_retry !== undefined;
+  const hasLegacyHttp429Policy = loaded.http_429_action !== undefined;
+  config.http_429_retry = hasHttp429Retry
+    ? normalizeRetryPolicyConfig(
+        loaded.http_429_retry,
+        DEFAULT_CONFIG.http_429_retry,
+        "http_429_retry",
+      )
+    : hasLegacyHttp429Policy
+      ? buildLegacyRetryPolicy(
+          config.http_429_action,
+          config.guard_retry_attempts,
+          DEFAULT_CONFIG.http_429_retry,
+          "http_429_retry",
+        )
+      : normalizeRetryPolicyConfig(
+          undefined,
+          DEFAULT_CONFIG.http_429_retry,
+          "http_429_retry",
+        );
+  if (hasHttp429Retry) {
+    config.http_429_action = retryPolicyToLegacyAction(
+      config.http_429_retry,
+      config.http_429_action,
+    );
+  }
+  config.upstream_unavailable_retry = normalizeRetryPolicyConfig(
+    loaded.upstream_unavailable_retry,
+    DEFAULT_CONFIG.upstream_unavailable_retry,
+    "upstream_unavailable_retry",
+  );
+  config.http_4xx_retry = normalizeRetryPolicyConfig(
+    loaded.http_4xx_retry,
+    DEFAULT_CONFIG.http_4xx_retry,
+    "http_4xx_retry",
+  );
+  config.http_5xx_retry = normalizeRetryPolicyConfig(
+    loaded.http_5xx_retry,
+    DEFAULT_CONFIG.http_5xx_retry,
+    "http_5xx_retry",
+  );
+  config.error_message_retry = normalizeRetryPolicyConfig(
+    loaded.error_message_retry,
+    DEFAULT_CONFIG.error_message_retry,
+    "error_message_retry",
+  );
   config.latency_guard = normalizeLatencyGuardConfig(
     loaded.latency_guard,
     DEFAULT_CONFIG.latency_guard,
@@ -5399,16 +5956,12 @@ async function executeProbeRequest(runtime, options) {
     timeoutHandle.unref?.();
 
     try {
-      const upstreamResponse = await fetchUpstreamWithRetry(
-        upstreamUrl,
-        {
-          method: "POST",
-          headers: probeHeaders,
-          body: JSON.stringify(profiledPayload),
-          signal: abortController.signal,
-        },
-        runtime.logger,
-      );
+      const upstreamResponse = await fetch(upstreamUrl, {
+        method: "POST",
+        headers: probeHeaders,
+        body: JSON.stringify(profiledPayload),
+        signal: abortController.signal,
+      });
       responseStatus = upstreamResponse.status;
       const bodyBuffer = Buffer.from(await upstreamResponse.arrayBuffer());
       parsedBody = isJsonContentType(upstreamResponse.headers.get("content-type"))
@@ -5480,16 +6033,12 @@ async function executeProbeAttempt(runtime, options) {
     timeoutHandle.unref?.();
 
     try {
-      const upstreamResponse = await fetchUpstreamWithRetry(
-        upstreamUrl,
-        {
-          method: "POST",
-          headers: probeHeaders,
-          body: JSON.stringify(profiledPayload),
-          signal: abortController.signal,
-        },
-        runtime.logger,
-      );
+      const upstreamResponse = await fetch(upstreamUrl, {
+        method: "POST",
+        headers: probeHeaders,
+        body: JSON.stringify(profiledPayload),
+        signal: abortController.signal,
+      });
       responseStatus = upstreamResponse.status;
       const bodyBuffer = Buffer.from(await upstreamResponse.arrayBuffer());
       parsedBody = isJsonContentType(upstreamResponse.headers.get("content-type"))
@@ -6367,15 +6916,98 @@ function buildEditableConfig(currentConfig, payload) {
   const legacyCapacityAction = nextRetryUpstreamCapacityErrors
     ? UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH
     : UPSTREAM_ERROR_ACTION_PASS_THROUGH;
-  const nextCapacityErrorAction = normalizeUpstreamErrorAction(
+  const requestedCapacityErrorAction = normalizeUpstreamErrorAction(
     payload.capacity_error_action,
     payload.retry_upstream_capacity_errors === undefined
       ? currentConfig.capacity_error_action || DEFAULT_CONFIG.capacity_error_action
       : legacyCapacityAction,
   );
-  const nextHttp429Action = normalizeUpstreamErrorAction(
+  const requestedHttp429Action = normalizeUpstreamErrorAction(
     payload.http_429_action,
     currentConfig.http_429_action || DEFAULT_CONFIG.http_429_action,
+  );
+  const capacityLegacyPolicyRequested =
+    payload.capacity_error_action !== undefined ||
+    payload.retry_upstream_capacity_errors !== undefined;
+  const nextCapacityRetry = payload.capacity_retry !== undefined
+    ? normalizeRetryPolicyPatch(
+        payload.capacity_retry,
+        currentConfig.capacity_retry,
+        DEFAULT_CONFIG.capacity_retry,
+        "capacity_retry",
+      )
+    : capacityLegacyPolicyRequested
+      ? buildLegacyRetryPolicy(
+          requestedCapacityErrorAction,
+          nextGuardRetryAttempts,
+          DEFAULT_CONFIG.capacity_retry,
+          "capacity_retry",
+        )
+      : normalizeRetryPolicyPatch(
+          undefined,
+          currentConfig.capacity_retry,
+          DEFAULT_CONFIG.capacity_retry,
+          "capacity_retry",
+        );
+  const nextHttp429Retry = payload.http_429_retry !== undefined
+    ? normalizeRetryPolicyPatch(
+        payload.http_429_retry,
+        currentConfig.http_429_retry,
+        DEFAULT_CONFIG.http_429_retry,
+        "http_429_retry",
+      )
+    : payload.http_429_action !== undefined
+      ? buildLegacyRetryPolicy(
+          requestedHttp429Action,
+          nextGuardRetryAttempts,
+          DEFAULT_CONFIG.http_429_retry,
+          "http_429_retry",
+        )
+      : normalizeRetryPolicyPatch(
+          undefined,
+          currentConfig.http_429_retry,
+          DEFAULT_CONFIG.http_429_retry,
+          "http_429_retry",
+        );
+  const nextCapacityErrorAction = payload.capacity_retry !== undefined
+    ? retryPolicyToLegacyAction(nextCapacityRetry)
+    : capacityLegacyPolicyRequested
+      ? requestedCapacityErrorAction
+      : normalizeUpstreamErrorAction(
+          currentConfig.capacity_error_action,
+          retryPolicyToLegacyAction(nextCapacityRetry),
+        );
+  const nextHttp429Action = payload.http_429_retry !== undefined
+    ? retryPolicyToLegacyAction(nextHttp429Retry)
+    : payload.http_429_action !== undefined
+      ? requestedHttp429Action
+      : normalizeUpstreamErrorAction(
+          currentConfig.http_429_action,
+          retryPolicyToLegacyAction(nextHttp429Retry),
+        );
+  const nextUpstreamUnavailableRetry = normalizeRetryPolicyPatch(
+    payload.upstream_unavailable_retry,
+    currentConfig.upstream_unavailable_retry,
+    DEFAULT_CONFIG.upstream_unavailable_retry,
+    "upstream_unavailable_retry",
+  );
+  const nextHttp4xxRetry = normalizeRetryPolicyPatch(
+    payload.http_4xx_retry,
+    currentConfig.http_4xx_retry,
+    DEFAULT_CONFIG.http_4xx_retry,
+    "http_4xx_retry",
+  );
+  const nextHttp5xxRetry = normalizeRetryPolicyPatch(
+    payload.http_5xx_retry,
+    currentConfig.http_5xx_retry,
+    DEFAULT_CONFIG.http_5xx_retry,
+    "http_5xx_retry",
+  );
+  const nextErrorMessageRetry = normalizeRetryPolicyPatch(
+    payload.error_message_retry,
+    currentConfig.error_message_retry,
+    DEFAULT_CONFIG.error_message_retry,
+    "error_message_retry",
   );
   if (
     payload.latency_guard !== undefined &&
@@ -6453,8 +7085,17 @@ function buildEditableConfig(currentConfig, payload) {
     guard_retry_attempts: nextGuardRetryAttempts,
     capacity_error_action: nextCapacityErrorAction,
     http_429_action: nextHttp429Action,
+    capacity_retry: nextCapacityRetry,
+    http_429_retry: nextHttp429Retry,
+    upstream_unavailable_retry: nextUpstreamUnavailableRetry,
+    http_4xx_retry: nextHttp4xxRetry,
+    http_5xx_retry: nextHttp5xxRetry,
+    error_message_retry: nextErrorMessageRetry,
     latency_guard: nextLatencyGuard,
-    retry_upstream_capacity_errors: nextRetryUpstreamCapacityErrors,
+    retry_upstream_capacity_errors:
+      payload.retry_upstream_capacity_errors === undefined
+        ? nextCapacityRetry.enabled
+        : nextRetryUpstreamCapacityErrors,
     stream_action: nextStreamAction,
     continuation_marker_text: nextContinuationMarkerText,
     log_match: payload.log_match === undefined ? currentConfig.log_match : Boolean(payload.log_match),
@@ -6471,6 +7112,7 @@ function buildManagementHtml() {
     historicalImportPath: HISTORICAL_IMPORT_API_PATH,
     configPath: CONFIG_API_PATH,
     logsPath: LOGS_API_PATH,
+    requestLinksPath: REQUEST_LINKS_API_PATH,
     restorePath: RESTORE_API_PATH,
   };
 
@@ -6666,13 +7308,14 @@ function buildManagementHtml() {
 
       .grid {
         display: grid;
+        grid-template-columns: minmax(0, 1fr);
         gap: 18px;
         margin-top: 22px;
       }
 
       @media (min-width: 900px) {
         .grid {
-          grid-template-columns: 1.1fr 0.9fr;
+          grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
         }
       }
 
@@ -6686,6 +7329,11 @@ function buildManagementHtml() {
 
       .card-inner {
         padding: 22px;
+      }
+
+      #rulesSection .card-inner,
+      #configForm {
+        min-width: 0;
       }
 
       .card h2 {
@@ -6858,8 +7506,10 @@ function buildManagementHtml() {
       }
 
       .policy-summary strong {
+        min-width: 0;
         font-size: 13px;
         line-height: 1.6;
+        overflow-wrap: anywhere;
       }
 
       .setting-group {
@@ -6879,6 +7529,83 @@ function buildManagementHtml() {
 
       @media (max-width: 720px) {
         .setting-row {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .retry-policy-row {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        align-items: end;
+      }
+
+      .retry-policy-row > .field {
+        min-width: 0;
+      }
+
+      .retry-policy-row > .field:first-child {
+        grid-column: 1 / -1;
+      }
+
+      .retry-policy-switch {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 38px;
+      }
+
+      .retry-policy-switch input[type="checkbox"] {
+        appearance: none;
+        position: relative;
+        width: 38px;
+        height: 22px;
+        min-height: 22px;
+        margin: 0;
+        padding: 0;
+        flex: 0 0 auto;
+        border: 1px solid rgba(100, 116, 139, 0.42);
+        border-radius: 999px;
+        background: rgba(100, 116, 139, 0.28);
+        cursor: pointer;
+        transition: background 140ms ease, border-color 140ms ease;
+      }
+
+      .retry-policy-switch input[type="checkbox"]::after {
+        content: "";
+        position: absolute;
+        top: 3px;
+        left: 3px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #ffffff;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+        transition: transform 140ms ease;
+      }
+
+      .retry-policy-switch input[type="checkbox"]:checked {
+        border-color: var(--accent);
+        background: var(--accent);
+      }
+
+      .retry-policy-switch input[type="checkbox"]:checked::after {
+        transform: translateX(16px);
+      }
+
+      .retry-policy-switch input[type="checkbox"]:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .retry-policy-switch label {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 800;
+        line-height: 1.35;
+        cursor: pointer;
+      }
+
+      @media (max-width: 720px) {
+        .retry-policy-row {
           grid-template-columns: 1fr;
         }
       }
@@ -7062,6 +7789,754 @@ function buildManagementHtml() {
         font-size: 13px;
         line-height: 1.6;
         color: var(--muted);
+      }
+
+      .live-subtitle {
+        margin: 0 0 6px;
+        font-size: 14px;
+        font-weight: 800;
+      }
+
+      .request-links-toolbar {
+        display: flex;
+        align-items: end;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .request-links-toolbar .live-meta {
+        margin-bottom: 0;
+      }
+
+      .request-links-toolbar .live-meta[data-tone="error"] {
+        color: #9e2f21;
+      }
+
+      .request-links-limit-field {
+        flex: 0 0 112px;
+        gap: 5px;
+      }
+
+      .request-links-limit-field label {
+        font-size: 12px;
+      }
+
+      .request-links-limit-field input {
+        min-height: 36px;
+        padding: 7px 10px;
+        border-radius: 12px;
+      }
+
+      .request-links-groups {
+        display: grid;
+        gap: 18px;
+        min-width: 0;
+        margin: 14px 0 22px;
+      }
+
+      .request-links-group {
+        min-width: 0;
+      }
+
+      .request-links-group-heading {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        min-height: 28px;
+        margin-bottom: 7px;
+      }
+
+      .request-links-group-title {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.4;
+        letter-spacing: 0;
+      }
+
+      .request-links-group-count {
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      .request-links-concurrency {
+        display: flex;
+        align-items: baseline;
+        gap: 7px;
+        margin: 0;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      .request-links-concurrency strong {
+        color: var(--accent);
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 18px;
+        line-height: 1;
+      }
+
+      .request-links-list {
+        max-height: 320px;
+        overflow: auto;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .request-links-group[data-request-links-group="active"] .request-links-list {
+        max-height: 220px;
+      }
+
+      .request-links-table {
+        margin: 0;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel-strong);
+      }
+
+      .request-links-table-head,
+      .request-link-button {
+        display: grid;
+        grid-template-columns:
+          minmax(0, 1.7fr) 82px 86px minmax(0, 0.9fr) 52px
+          minmax(0, 1fr) 80px 68px;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .request-links-table-head {
+        min-height: 34px;
+        padding: 7px 12px;
+        border-bottom: 1px solid var(--line);
+        color: var(--muted);
+        background: rgba(31, 29, 26, 0.035);
+        font-size: 11px;
+        font-weight: 800;
+        justify-items: center;
+        text-align: center;
+      }
+
+      .request-link-item {
+        border-bottom: 1px solid var(--line);
+      }
+
+      .request-link-item:last-child {
+        border-bottom: 0;
+      }
+
+      .request-link-button {
+        width: 100%;
+        min-height: 58px;
+        padding: 9px 12px;
+        border: 0;
+        border-radius: 0;
+        color: var(--ink);
+        background: transparent;
+        font: inherit;
+        text-align: center;
+        cursor: pointer;
+        transition: background-color 140ms ease, box-shadow 140ms ease;
+      }
+
+      .request-link-button:hover {
+        background: rgba(31, 111, 95, 0.065);
+      }
+
+      .request-link-button:focus-visible {
+        position: relative;
+        z-index: 1;
+        outline: 2px solid var(--accent);
+        outline-offset: -2px;
+      }
+
+      .request-link-main {
+        width: 100%;
+        min-width: 0;
+        text-align: center;
+      }
+
+      .request-link-main-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: center;
+        gap: 8px;
+        min-width: 0;
+        margin-top: 3px;
+      }
+
+      .request-link-time,
+      .request-link-method,
+      .request-link-cell,
+      .request-link-url {
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 11px;
+        line-height: 1.45;
+      }
+
+      .request-link-time {
+        color: var(--muted);
+        white-space: nowrap;
+      }
+
+      .request-link-method {
+        color: var(--accent);
+        font-weight: 800;
+      }
+
+      .request-link-url {
+        display: block;
+        min-width: 0;
+        margin-top: 0;
+        overflow: hidden;
+        color: var(--ink);
+        text-align: center;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .request-link-cell {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        min-width: 0;
+        color: var(--muted);
+        text-align: center;
+      }
+
+      .request-link-cell strong {
+        color: var(--ink);
+        font-weight: 700;
+      }
+
+      .request-link-cell-label {
+        display: none;
+        margin-bottom: 2px;
+        color: var(--muted);
+        font-family: "Segoe UI Variable", "Bahnschrift", "Segoe UI", sans-serif;
+        font-size: 10px;
+        font-weight: 700;
+      }
+
+      .request-link-token-cell {
+        overflow-wrap: anywhere;
+      }
+
+      .request-link-token-badges {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-width: 0;
+      }
+
+      .request-link-http-badges {
+        display: flex;
+        flex-direction: column;
+        flex-wrap: nowrap;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-width: 0;
+      }
+
+      .request-link-badge,
+      .request-link-http-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        max-width: 100%;
+        min-height: 22px;
+        padding: 3px 6px;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        font-size: 10px;
+        font-weight: 800;
+        line-height: 1.25;
+        text-align: center;
+        overflow-wrap: anywhere;
+      }
+
+      .request-link-badge[data-tone="neutral"] {
+        color: #53606a;
+        border-color: rgba(83, 96, 106, 0.2);
+        background: rgba(83, 96, 106, 0.08);
+      }
+
+      .request-link-badge[data-tone="info"] {
+        color: #155a91;
+        border-color: rgba(21, 90, 145, 0.22);
+        background: rgba(53, 139, 214, 0.12);
+      }
+
+      .request-link-badge[data-tone="success"],
+      .request-link-http-badge[data-tone="success"] {
+        color: #17614f;
+        border-color: rgba(23, 97, 79, 0.22);
+        background: rgba(31, 111, 95, 0.12);
+      }
+
+      .request-link-badge[data-tone="warning"],
+      .request-link-http-badge[data-tone="warning"] {
+        color: #785615;
+        border-color: rgba(120, 86, 21, 0.22);
+        background: rgba(214, 164, 53, 0.13);
+      }
+
+      .request-link-badge[data-tone="danger"],
+      .request-link-http-badge[data-tone="danger"] {
+        color: #9e2f21;
+        border-color: rgba(158, 47, 33, 0.22);
+        background: rgba(192, 69, 51, 0.11);
+      }
+
+      .request-link-http-badge {
+        white-space: nowrap;
+      }
+
+      .request-link-http-badge[data-side="client"] {
+        color: #155a91;
+        border-color: rgba(21, 90, 145, 0.22);
+        background: rgba(53, 139, 214, 0.12);
+      }
+
+      .request-link-http-badge[data-side="upstream"] {
+        color: #17614f;
+        border-color: rgba(23, 97, 79, 0.22);
+        background: rgba(31, 111, 95, 0.12);
+      }
+
+      .request-link-http-badge[data-tone="success"] {
+        color: #17614f;
+        border-color: rgba(23, 97, 79, 0.22);
+        background: rgba(31, 111, 95, 0.12);
+      }
+
+      .request-link-http-badge[data-tone="warning"] {
+        color: #785615;
+        border-color: rgba(120, 86, 21, 0.22);
+        background: rgba(214, 164, 53, 0.13);
+      }
+
+      .request-link-http-badge[data-tone="danger"] {
+        color: #9e2f21;
+        border-color: rgba(158, 47, 33, 0.22);
+        background: rgba(192, 69, 51, 0.11);
+      }
+
+      .request-link-http-empty {
+        color: var(--muted);
+      }
+
+      .request-link-status,
+      .request-link-intercept {
+        display: inline-flex;
+        align-items: center;
+        width: fit-content;
+        min-height: 24px;
+        padding: 3px 7px;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 800;
+        line-height: 1.2;
+        white-space: nowrap;
+      }
+
+      .request-link-status-cell,
+      .request-link-intercept-cell {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 0;
+        text-align: center;
+      }
+
+      .request-link-status[data-state="preparing"] {
+        color: #785615;
+        border-color: rgba(120, 86, 21, 0.22);
+        background: rgba(214, 164, 53, 0.13);
+      }
+
+      .request-link-status[data-state="running"] {
+        color: #155a91;
+        border-color: rgba(21, 90, 145, 0.22);
+        background: rgba(53, 139, 214, 0.12);
+      }
+
+      .request-link-status[data-state="completed"] {
+        color: #17614f;
+        border-color: rgba(23, 97, 79, 0.22);
+        background: rgba(31, 111, 95, 0.12);
+      }
+
+      .request-link-status[data-state="failed"] {
+        color: #9e2f21;
+        border-color: rgba(158, 47, 33, 0.22);
+        background: rgba(192, 69, 51, 0.11);
+      }
+
+      .request-link-intercept[data-state="pending"] {
+        color: var(--muted);
+        border-color: var(--line);
+        background: rgba(108, 101, 92, 0.07);
+      }
+
+      .request-link-intercept[data-state="not_intercepted"] {
+        color: #17614f;
+        border-color: rgba(23, 97, 79, 0.22);
+        background: rgba(31, 111, 95, 0.12);
+      }
+
+      .request-link-intercept[data-state="intercepted"] {
+        color: #9e2f21;
+        border-color: rgba(158, 47, 33, 0.22);
+        background: rgba(192, 69, 51, 0.11);
+      }
+
+      .request-link-intercept[data-state="recovered"] {
+        color: #17614f;
+        border-color: rgba(23, 97, 79, 0.22);
+        background: rgba(31, 111, 95, 0.12);
+      }
+
+      .request-link-empty {
+        padding: 24px 12px;
+        color: var(--muted);
+        font-size: 13px;
+        text-align: center;
+      }
+
+      .request-link-dialog {
+        width: min(960px, calc(100vw - 32px));
+        max-width: none;
+        max-height: min(86vh, 780px);
+        margin: auto;
+        padding: 0;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--ink);
+        background: var(--panel-strong);
+        box-shadow: 0 24px 70px rgba(31, 29, 26, 0.28);
+      }
+
+      .request-link-dialog::backdrop {
+        background: rgba(18, 22, 24, 0.58);
+      }
+
+      .request-link-dialog-shell {
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr);
+        max-height: min(86vh, 780px);
+      }
+
+      .request-link-dialog-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        min-height: 58px;
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .request-link-dialog-title-wrap {
+        min-width: 0;
+      }
+
+      .request-link-dialog-title {
+        margin: 0;
+        font-size: 17px;
+        line-height: 1.3;
+      }
+
+      .request-link-dialog-meta {
+        margin: 3px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .request-link-dialog-close {
+        display: grid;
+        flex: 0 0 36px;
+        width: 36px;
+        height: 36px;
+        place-items: center;
+        padding: 0;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        color: var(--ink);
+        background: transparent;
+        font-size: 22px;
+        line-height: 1;
+        cursor: pointer;
+      }
+
+      .request-link-dialog-close:hover,
+      .request-link-dialog-close:focus-visible {
+        color: var(--accent);
+        border-color: var(--accent);
+        outline: none;
+      }
+
+      .request-link-detail-body {
+        overflow: auto;
+        padding: 0 16px 18px;
+      }
+
+      .request-link-detail-loading,
+      .request-link-detail-error {
+        margin: 0;
+        padding: 28px 0;
+        color: var(--muted);
+        text-align: center;
+      }
+
+      .request-link-detail-error {
+        color: #9e2f21;
+      }
+
+      .request-link-detail-section {
+        padding: 16px 0;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .request-link-detail-section:last-child {
+        border-bottom: 0;
+      }
+
+      .request-link-detail-section h4 {
+        margin: 0 0 12px;
+        font-size: 13px;
+        line-height: 1.4;
+      }
+
+      .request-link-detail-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px 16px;
+        margin: 0;
+      }
+
+      .request-link-detail-pair {
+        min-width: 0;
+      }
+
+      .request-link-detail-pair[data-span="2"] {
+        grid-column: span 2;
+      }
+
+      .request-link-detail-pair[data-span="4"] {
+        grid-column: 1 / -1;
+      }
+
+      .request-link-detail-pair dt {
+        margin: 0 0 3px;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      .request-link-detail-pair dd {
+        margin: 0;
+        color: var(--ink);
+        font-size: 12px;
+        line-height: 1.5;
+        overflow-wrap: anywhere;
+      }
+
+      .request-link-detail-pair dd[data-mono="true"] {
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 11px;
+      }
+
+      .request-link-detail-pair dd[data-display="badges"] {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .request-link-detail-pair dd[data-display="badges"] .request-link-http-badges {
+        align-items: flex-start;
+      }
+
+      .request-link-content-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin: -4px 0 10px;
+        color: var(--muted);
+        font-size: 11px;
+      }
+
+      .request-link-content-meta span {
+        display: inline-flex;
+        align-items: center;
+        min-height: 22px;
+        padding: 3px 7px;
+        border: 1px solid rgba(83, 96, 106, 0.18);
+        border-radius: 6px;
+        background: rgba(83, 96, 106, 0.07);
+        line-height: 1.25;
+      }
+
+      .request-link-content-viewer {
+        max-height: 360px;
+        margin: 0;
+        padding: 12px 14px;
+        overflow: auto;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        color: var(--ink);
+        background: rgba(31, 29, 26, 0.035);
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 11px;
+        line-height: 1.65;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        tab-size: 2;
+      }
+
+      .request-link-content-empty {
+        margin: 0;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .request-link-attempt-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+      }
+
+      .request-link-attempt-table {
+        width: 100%;
+        min-width: 1120px;
+        border-collapse: collapse;
+        font-size: 11px;
+      }
+
+      .request-link-attempt-table th,
+      .request-link-attempt-table td {
+        padding: 8px 9px;
+        border-bottom: 1px solid var(--line);
+        text-align: center;
+        vertical-align: middle;
+      }
+
+      .request-link-attempt-table tbody tr:last-child td {
+        border-bottom: 0;
+      }
+
+      .request-link-attempt-table td {
+        font-family: "Cascadia Code", "Consolas", monospace;
+      }
+
+      .request-link-attempt-table td > .request-link-badge,
+      .request-link-attempt-table td > .request-link-http-badges,
+      .request-link-attempt-table td > .request-link-token-badges {
+        margin-inline: auto;
+      }
+
+      @media (max-width: 1100px) {
+        .request-links-table-head {
+          display: none;
+        }
+
+        .request-link-button {
+          grid-template-columns: minmax(0, 1.8fr) 86px 94px minmax(132px, 0.9fr);
+          gap: 9px 12px;
+        }
+
+        .request-link-cell-label {
+          display: block;
+        }
+      }
+
+      @media (max-width: 620px) {
+        .request-links-toolbar {
+          align-items: stretch;
+          flex-direction: column;
+        }
+
+        .request-links-group-heading {
+          align-items: flex-start;
+          flex-direction: column;
+          gap: 4px;
+        }
+
+        .request-links-limit-field {
+          flex-basis: auto;
+          width: 112px;
+        }
+
+        .request-link-button {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 9px 12px;
+          min-height: 0;
+          padding: 12px;
+        }
+
+        .request-link-main {
+          grid-column: 1 / -1;
+          grid-row: 1;
+        }
+
+        .request-link-status-cell {
+          grid-column: 1;
+          grid-row: 2;
+        }
+
+        .request-link-intercept-cell {
+          grid-column: 2;
+          grid-row: 2;
+        }
+
+        .request-link-http-cell,
+        .request-link-attempt-cell {
+          grid-row: 3;
+        }
+
+        .request-link-token-cell {
+          grid-column: 1 / -1;
+          grid-row: 4;
+        }
+
+        .request-link-tps-cell,
+        .request-link-duration-cell {
+          grid-row: 5;
+        }
+
+        .request-link-url {
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+
+        .request-link-dialog {
+          width: calc(100vw - 16px);
+          max-height: calc(100vh - 16px);
+        }
+
+        .request-link-dialog-shell {
+          max-height: calc(100vh - 16px);
+        }
+
+        .request-link-detail-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .request-link-detail-pair[data-span="4"] {
+          grid-column: 1 / -1;
+        }
       }
 
       .log-output {
@@ -7441,9 +8916,61 @@ function buildManagementHtml() {
       html[data-theme="dark"] .checkbox-chip,
       html[data-theme="dark"] .range-bar,
       html[data-theme="dark"] .signal-chart,
-      html[data-theme="dark"] .table-wrap {
+      html[data-theme="dark"] .table-wrap,
+      html[data-theme="dark"] .request-links-table,
+      html[data-theme="dark"] .request-link-dialog {
         background: var(--panel-strong);
         border-color: rgba(148, 163, 184, 0.16);
+      }
+
+      html[data-theme="dark"] .request-links-table-head {
+        background: rgba(148, 163, 184, 0.07);
+      }
+
+      html[data-theme="dark"] .request-link-button:hover {
+        background: rgba(32, 230, 195, 0.065);
+      }
+
+      html[data-theme="dark"] .request-link-status[data-state="preparing"] {
+        color: #f4c86a;
+      }
+
+      html[data-theme="dark"] .request-link-status[data-state="running"] {
+        color: #7cc4ff;
+      }
+
+      html[data-theme="dark"] .request-link-status[data-state="completed"],
+      html[data-theme="dark"] .request-link-intercept[data-state="not_intercepted"],
+      html[data-theme="dark"] .request-link-intercept[data-state="recovered"] {
+        color: #69e5c7;
+      }
+
+      html[data-theme="dark"] .request-link-status[data-state="failed"],
+      html[data-theme="dark"] .request-link-intercept[data-state="intercepted"] {
+        color: #fda4af;
+      }
+
+      html[data-theme="dark"] .request-link-badge[data-tone="neutral"] {
+        color: #cbd5e1;
+      }
+
+      html[data-theme="dark"] .request-link-badge[data-tone="info"] {
+        color: #7cc4ff;
+      }
+
+      html[data-theme="dark"] .request-link-badge[data-tone="success"],
+      html[data-theme="dark"] .request-link-http-badge[data-tone="success"] {
+        color: #69e5c7;
+      }
+
+      html[data-theme="dark"] .request-link-badge[data-tone="warning"],
+      html[data-theme="dark"] .request-link-http-badge[data-tone="warning"] {
+        color: #f4c86a;
+      }
+
+      html[data-theme="dark"] .request-link-badge[data-tone="danger"],
+      html[data-theme="dark"] .request-link-http-badge[data-tone="danger"] {
+        color: #fda4af;
       }
 
       html[data-theme="dark"] .eyebrow,
@@ -7714,7 +9241,7 @@ function buildManagementHtml() {
                     <input id="statusCodeInput" name="non_stream_status_code" type="number" min="100" max="599" />
                   </div>
                 </div>
-                <div class="hint">所有命中后内部动作共用这里的次数：reasoning、续写恢复、Capacity、HTTP 429 与首个有效输出超时；0 表示不做内部追加尝试。</div>
+                <div class="hint">reasoning、续写恢复与首个有效输出超时共用这里的次数；六组错误重试使用各自的独立次数。0 表示本组保护不做内部追加尝试。</div>
                 <div class="field rule-mode-field">
                   <label>拦截范围</label>
                   <div class="inline-toggle rule-mode-toggle">
@@ -7729,29 +9256,120 @@ function buildManagementHtml() {
                 </div>
               </div>
 
+              <div hidden aria-hidden="true">
+                <select id="capacityErrorActionSelect" name="capacity_error_action" tabindex="-1">
+                  <option value="pass_through">直接透传</option>
+                  <option value="return_502">直接返回 502</option>
+                  <option value="retry_then_pass_through">重试，耗尽后透传</option>
+                  <option value="retry_then_502">重试，耗尽后返回 502</option>
+                </select>
+                <select id="http429ActionSelect" name="http_429_action" tabindex="-1">
+                  <option value="pass_through">直接透传</option>
+                  <option value="return_502">直接返回 502</option>
+                  <option value="retry_then_pass_through">重试，耗尽后透传</option>
+                  <option value="retry_then_502">重试，耗尽后返回 502</option>
+                </select>
+              </div>
+
               <div class="setting-group">
-                <div class="setting-group-title">上游错误策略</div>
-                <div class="setting-row">
+                <div class="setting-group-title">错误重试策略</div>
+                <div class="setting-row retry-policy-row">
                   <div class="field compact-config-field">
-                    <label for="capacityErrorActionSelect">Capacity</label>
-                    <select id="capacityErrorActionSelect" name="capacity_error_action">
-                      <option value="pass_through">直接透传</option>
-                      <option value="return_502">直接返回 502</option>
-                      <option value="retry_then_pass_through">重试，耗尽后透传</option>
-                      <option value="retry_then_502">重试，耗尽后返回 502</option>
-                    </select>
+                    <div class="retry-policy-switch">
+                      <input id="capacityRetryEnabledInput" type="checkbox" role="switch" />
+                      <label for="capacityRetryEnabledInput">Capacity</label>
+                    </div>
                   </div>
                   <div class="field compact-config-field">
-                    <label for="http429ActionSelect">HTTP 429</label>
-                    <select id="http429ActionSelect" name="http_429_action">
-                      <option value="pass_through">直接透传</option>
-                      <option value="return_502">直接返回 502</option>
-                      <option value="retry_then_pass_through">重试，耗尽后透传</option>
-                      <option value="retry_then_502">重试，耗尽后返回 502</option>
-                    </select>
+                    <label for="capacityRetryMaxRetriesInput">重试次数</label>
+                    <input id="capacityRetryMaxRetriesInput" type="number" min="0" step="1" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="capacityRetryIntervalMsInput">重试间隔（ms）</label>
+                    <input id="capacityRetryIntervalMsInput" type="number" min="0" step="1" required />
                   </div>
                 </div>
-                <div class="hint">Capacity 仅匹配明确容量错误；普通 HTTP 429 使用独立动作，二者不会重复扣减重试预算。</div>
+                <div class="setting-row retry-policy-row">
+                  <div class="field compact-config-field">
+                    <div class="retry-policy-switch">
+                      <input id="http429RetryEnabledInput" type="checkbox" role="switch" />
+                      <label for="http429RetryEnabledInput">HTTP 429</label>
+                    </div>
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="http429RetryMaxRetriesInput">重试次数</label>
+                    <input id="http429RetryMaxRetriesInput" type="number" min="0" step="1" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="http429RetryIntervalMsInput">重试间隔（ms）</label>
+                    <input id="http429RetryIntervalMsInput" type="number" min="0" step="1" required />
+                  </div>
+                </div>
+                <div class="setting-row retry-policy-row">
+                  <div class="field compact-config-field">
+                    <div class="retry-policy-switch">
+                      <input id="upstreamUnavailableRetryEnabledInput" type="checkbox" role="switch" />
+                      <label for="upstreamUnavailableRetryEnabledInput">HTTP 502/503 上游不可用</label>
+                    </div>
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="upstreamUnavailableRetryMaxRetriesInput">重试次数</label>
+                    <input id="upstreamUnavailableRetryMaxRetriesInput" type="number" min="0" step="1" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="upstreamUnavailableRetryIntervalMsInput">重试间隔（ms）</label>
+                    <input id="upstreamUnavailableRetryIntervalMsInput" type="number" min="0" step="1" required />
+                  </div>
+                </div>
+                <div class="setting-row retry-policy-row">
+                  <div class="field compact-config-field">
+                    <div class="retry-policy-switch">
+                      <input id="http4xxRetryEnabledInput" type="checkbox" role="switch" />
+                      <label for="http4xxRetryEnabledInput">其它 4xx</label>
+                    </div>
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="http4xxRetryMaxRetriesInput">重试次数</label>
+                    <input id="http4xxRetryMaxRetriesInput" type="number" min="0" step="1" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="http4xxRetryIntervalMsInput">重试间隔（ms）</label>
+                    <input id="http4xxRetryIntervalMsInput" type="number" min="0" step="1" required />
+                  </div>
+                </div>
+                <div class="setting-row retry-policy-row">
+                  <div class="field compact-config-field">
+                    <div class="retry-policy-switch">
+                      <input id="http5xxRetryEnabledInput" type="checkbox" role="switch" />
+                      <label for="http5xxRetryEnabledInput">其它 5xx</label>
+                    </div>
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="http5xxRetryMaxRetriesInput">重试次数</label>
+                    <input id="http5xxRetryMaxRetriesInput" type="number" min="0" step="1" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="http5xxRetryIntervalMsInput">重试间隔（ms）</label>
+                    <input id="http5xxRetryIntervalMsInput" type="number" min="0" step="1" required />
+                  </div>
+                </div>
+                <div class="setting-row retry-policy-row">
+                  <div class="field compact-config-field">
+                    <div class="retry-policy-switch">
+                      <input id="errorMessageRetryEnabledInput" type="checkbox" role="switch" />
+                      <label for="errorMessageRetryEnabledInput">error.message 兜底</label>
+                    </div>
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="errorMessageRetryMaxRetriesInput">重试次数</label>
+                    <input id="errorMessageRetryMaxRetriesInput" type="number" min="0" step="1" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="errorMessageRetryIntervalMsInput">重试间隔（ms）</label>
+                    <input id="errorMessageRetryIntervalMsInput" type="number" min="0" step="1" required />
+                  </div>
+                </div>
+                <div class="hint">六组策略各自使用独立开关、重试次数和间隔；Capacity 优先于状态码，429 优先于其它 4xx，502/503 优先于其它 5xx，error.message 只作为最后兜底。重试耗尽后原样透传最后一次上游响应。</div>
               </div>
 
               <div class="setting-group">
@@ -7805,10 +9423,113 @@ function buildManagementHtml() {
         <section class="card wide-card" id="logsSection">
           <div class="card-inner">
             <h2>实时日志</h2>
+            <div class="request-links-toolbar">
+              <div>
+                <p class="live-subtitle">实时请求链接</p>
+                <p class="live-meta" id="requestLinksMeta" aria-live="polite">正在读取请求链接...</p>
+              </div>
+              <div class="field request-links-limit-field">
+                <label for="requestLinksLimitInput">显示条数</label>
+                <input id="requestLinksLimitInput" type="number" min="1" max="100" step="1" value="100" inputmode="numeric" />
+              </div>
+            </div>
+            <div class="request-links-groups" id="requestLinksTables">
+              <section class="request-links-group" data-request-links-group="active" aria-labelledby="requestLinksActiveTitle">
+                <div class="request-links-group-heading">
+                  <h3 class="request-links-group-title" id="requestLinksActiveTitle">
+                    正在请求
+                    <span class="request-links-group-count"><strong id="requestLinksActiveCount">0</strong> 条</span>
+                  </h3>
+                  <p class="request-links-concurrency">
+                    当前并发
+                    <strong id="requestLinksActiveProxyCount" aria-live="polite">0</strong>
+                  </p>
+                </div>
+                <div class="request-links-table">
+                  <div class="request-links-table-head" aria-hidden="true">
+                    <span>请求</span>
+                    <span>状态</span>
+                    <span>拦截</span>
+                    <span>状态码</span>
+                    <span>尝试</span>
+                    <span>Token 明细</span>
+                    <span>输出速率</span>
+                    <span>耗时</span>
+                  </div>
+                  <ol class="request-links-list" id="requestLinksActiveList">
+                    <li class="request-link-empty">正在读取请求链接...</li>
+                  </ol>
+                </div>
+              </section>
+              <section class="request-links-group" data-request-links-group="success" aria-labelledby="requestLinksSuccessTitle">
+                <div class="request-links-group-heading">
+                  <h3 class="request-links-group-title" id="requestLinksSuccessTitle">
+                    成功
+                    <span class="request-links-group-count"><strong id="requestLinksSuccessCount">0</strong> 条</span>
+                  </h3>
+                </div>
+                <div class="request-links-table">
+                  <div class="request-links-table-head" aria-hidden="true">
+                    <span>请求</span>
+                    <span>状态</span>
+                    <span>拦截</span>
+                    <span>状态码</span>
+                    <span>尝试</span>
+                    <span>Token 明细</span>
+                    <span>输出速率</span>
+                    <span>耗时</span>
+                  </div>
+                  <ol class="request-links-list" id="requestLinksSuccessList">
+                    <li class="request-link-empty">正在读取请求链接...</li>
+                  </ol>
+                </div>
+              </section>
+              <section class="request-links-group" data-request-links-group="failure" aria-labelledby="requestLinksFailureTitle">
+                <div class="request-links-group-heading">
+                  <h3 class="request-links-group-title" id="requestLinksFailureTitle">
+                    失败
+                    <span class="request-links-group-count"><strong id="requestLinksFailureCount">0</strong> 条</span>
+                  </h3>
+                </div>
+                <div class="request-links-table">
+                  <div class="request-links-table-head" aria-hidden="true">
+                    <span>请求</span>
+                    <span>状态</span>
+                    <span>拦截</span>
+                    <span>状态码</span>
+                    <span>尝试</span>
+                    <span>Token 明细</span>
+                    <span>输出速率</span>
+                    <span>耗时</span>
+                  </div>
+                  <ol class="request-links-list" id="requestLinksFailureList">
+                    <li class="request-link-empty">正在读取请求链接...</li>
+                  </ol>
+                </div>
+              </section>
+            </div>
+            <p class="live-subtitle">日志明细</p>
             <p class="live-meta" id="logsMeta">正在读取日志...</p>
             <pre class="log-output" id="logsOutput">正在读取日志...</pre>
           </div>
         </section>
+
+        <dialog class="request-link-dialog" id="requestLinkDetailDialog" aria-labelledby="requestLinkDetailTitle">
+          <div class="request-link-dialog-shell">
+            <header class="request-link-dialog-header">
+              <div class="request-link-dialog-title-wrap">
+                <h3 class="request-link-dialog-title" id="requestLinkDetailTitle">请求详情</h3>
+                <p class="request-link-dialog-meta" id="requestLinkDetailMeta">正在读取...</p>
+              </div>
+              <form method="dialog">
+                <button class="request-link-dialog-close" type="submit" aria-label="关闭请求详情" title="关闭">×</button>
+              </form>
+            </header>
+            <div class="request-link-detail-body" id="requestLinkDetailBody">
+              <p class="request-link-detail-loading">正在读取请求详情...</p>
+            </div>
+          </div>
+        </dialog>
 
         <section class="card wide-card" id="reasoningBehaviorSection">
           <div class="card-inner">
@@ -8347,6 +10068,24 @@ function buildManagementHtml() {
         guardRetryAttemptsInput: document.getElementById('guardRetryAttemptsInput'),
         capacityErrorActionSelect: document.getElementById('capacityErrorActionSelect'),
         http429ActionSelect: document.getElementById('http429ActionSelect'),
+        capacityRetryEnabledInput: document.getElementById('capacityRetryEnabledInput'),
+        capacityRetryMaxRetriesInput: document.getElementById('capacityRetryMaxRetriesInput'),
+        capacityRetryIntervalMsInput: document.getElementById('capacityRetryIntervalMsInput'),
+        http429RetryEnabledInput: document.getElementById('http429RetryEnabledInput'),
+        http429RetryMaxRetriesInput: document.getElementById('http429RetryMaxRetriesInput'),
+        http429RetryIntervalMsInput: document.getElementById('http429RetryIntervalMsInput'),
+        upstreamUnavailableRetryEnabledInput: document.getElementById('upstreamUnavailableRetryEnabledInput'),
+        upstreamUnavailableRetryMaxRetriesInput: document.getElementById('upstreamUnavailableRetryMaxRetriesInput'),
+        upstreamUnavailableRetryIntervalMsInput: document.getElementById('upstreamUnavailableRetryIntervalMsInput'),
+        http4xxRetryEnabledInput: document.getElementById('http4xxRetryEnabledInput'),
+        http4xxRetryMaxRetriesInput: document.getElementById('http4xxRetryMaxRetriesInput'),
+        http4xxRetryIntervalMsInput: document.getElementById('http4xxRetryIntervalMsInput'),
+        http5xxRetryEnabledInput: document.getElementById('http5xxRetryEnabledInput'),
+        http5xxRetryMaxRetriesInput: document.getElementById('http5xxRetryMaxRetriesInput'),
+        http5xxRetryIntervalMsInput: document.getElementById('http5xxRetryIntervalMsInput'),
+        errorMessageRetryEnabledInput: document.getElementById('errorMessageRetryEnabledInput'),
+        errorMessageRetryMaxRetriesInput: document.getElementById('errorMessageRetryMaxRetriesInput'),
+        errorMessageRetryIntervalMsInput: document.getElementById('errorMessageRetryIntervalMsInput'),
         latencyGuardEnabledInput: document.getElementById('latencyGuardEnabledInput'),
         firstProgressTimeoutMsInput: document.getElementById('firstProgressTimeoutMsInput'),
         firstProgressActionSelect: document.getElementById('firstProgressActionSelect'),
@@ -8455,6 +10194,20 @@ function buildManagementHtml() {
         historicalImportCodexLogsBody: document.getElementById('historicalImportCodexLogsBody'),
         historicalImportSessionsBody: document.getElementById('historicalImportSessionsBody'),
         statsFootnote: document.getElementById('statsFootnote'),
+        requestLinksMeta: document.getElementById('requestLinksMeta'),
+        requestLinksLimitInput: document.getElementById('requestLinksLimitInput'),
+        requestLinksTables: document.getElementById('requestLinksTables'),
+        requestLinksActiveList: document.getElementById('requestLinksActiveList'),
+        requestLinksSuccessList: document.getElementById('requestLinksSuccessList'),
+        requestLinksFailureList: document.getElementById('requestLinksFailureList'),
+        requestLinksActiveCount: document.getElementById('requestLinksActiveCount'),
+        requestLinksSuccessCount: document.getElementById('requestLinksSuccessCount'),
+        requestLinksFailureCount: document.getElementById('requestLinksFailureCount'),
+        requestLinksActiveProxyCount: document.getElementById('requestLinksActiveProxyCount'),
+        requestLinkDetailDialog: document.getElementById('requestLinkDetailDialog'),
+        requestLinkDetailTitle: document.getElementById('requestLinkDetailTitle'),
+        requestLinkDetailMeta: document.getElementById('requestLinkDetailMeta'),
+        requestLinkDetailBody: document.getElementById('requestLinkDetailBody'),
         logsMeta: document.getElementById('logsMeta'),
         logsOutput: document.getElementById('logsOutput'),
         themeToggleButton: document.getElementById('themeToggleButton'),
@@ -8462,7 +10215,9 @@ function buildManagementHtml() {
         themeToggleText: document.getElementById('themeToggleText'),
       };
       const themeStorageKey = 'codexRetryGatewayTheme';
+      const requestLinksLimitStorageKey = 'codexRetryGatewayRequestLinksLimit';
       let hasLoadedForm = false;
+      let requestLinksLimit = 100;
       let lastLogSeq = 0;
       let lastGatewayStartedAt = null;
       let logsNeedFullReload = false;
@@ -8478,6 +10233,9 @@ function buildManagementHtml() {
       let latestReasoningRecentSampleRows = [];
       let reasoningExportPollTimer = null;
       let historicalImportPollTimer = null;
+      let requestLinksLimitApplyTimer = null;
+      let openRequestLinkDetailSeq = null;
+      let requestLinkDetailLoadSequence = 0;
       const openSuspiciousEvidenceSampleKeys = new Set();
       const openProbeEvidenceSampleKeys = new Set();
 
@@ -8839,6 +10597,36 @@ function buildManagementHtml() {
         }
       }
 
+      function normalizeRequestLinksLimit(value) {
+        const normalized = String(value ?? '').trim();
+        if (!/^-?\\d+$/.test(normalized)) {
+          return 100;
+        }
+        const parsed = Number(normalized);
+        if (!Number.isInteger(parsed)) {
+          return 100;
+        }
+        return Math.min(100, Math.max(1, parsed));
+      }
+
+      function getStoredRequestLinksLimit() {
+        try {
+          return normalizeRequestLinksLimit(
+            window.localStorage.getItem(requestLinksLimitStorageKey),
+          );
+        } catch {
+          return 100;
+        }
+      }
+
+      function storeRequestLinksLimit(limit) {
+        try {
+          window.localStorage.setItem(requestLinksLimitStorageKey, String(limit));
+        } catch {
+          // 浏览器禁用本地存储时，显示条数仍在当前页面会话内生效。
+        }
+      }
+
       function syncReasoningMatchModeFromForm() {
         const ruleDisabled = refs.interceptRuleModeSelect.value === 'none';
         const formulaMode = refs.reasoningMatchModeSelect.value === 'formula_518n_minus_2';
@@ -8874,6 +10662,24 @@ function buildManagementHtml() {
         refs.totalTimeoutMsInput.disabled = disabled;
       }
 
+      function getErrorRetryControlRows() {
+        return [
+          ['Capacity', refs.capacityRetryEnabledInput, refs.capacityRetryMaxRetriesInput, refs.capacityRetryIntervalMsInput],
+          ['HTTP 429', refs.http429RetryEnabledInput, refs.http429RetryMaxRetriesInput, refs.http429RetryIntervalMsInput],
+          ['HTTP 502/503 上游不可用', refs.upstreamUnavailableRetryEnabledInput, refs.upstreamUnavailableRetryMaxRetriesInput, refs.upstreamUnavailableRetryIntervalMsInput],
+          ['其它 4xx', refs.http4xxRetryEnabledInput, refs.http4xxRetryMaxRetriesInput, refs.http4xxRetryIntervalMsInput],
+          ['其它 5xx', refs.http5xxRetryEnabledInput, refs.http5xxRetryMaxRetriesInput, refs.http5xxRetryIntervalMsInput],
+          ['error.message 兜底', refs.errorMessageRetryEnabledInput, refs.errorMessageRetryMaxRetriesInput, refs.errorMessageRetryIntervalMsInput],
+        ];
+      }
+
+      function syncErrorRetryControlsFromForm() {
+        for (const [, enabledInput, maxRetriesInput, intervalInput] of getErrorRetryControlRows()) {
+          maxRetriesInput.disabled = !enabledInput.checked;
+          intervalInput.disabled = !enabledInput.checked;
+        }
+      }
+
       function describeStreamActionFromForm() {
         const attempts = Number.parseInt(refs.guardRetryAttemptsInput.value, 10);
         const safeAttempts = Number.isFinite(attempts) && attempts >= 0 ? attempts : 0;
@@ -8891,10 +10697,11 @@ function buildManagementHtml() {
         const ruleSummary = refs.interceptRuleModeSelect.value === 'none'
           ? describeRuleTargetFromForm()
           : describeRuleTargetFromForm() + ' -> ' + describeStreamActionFromForm();
-        const protectionSummary = [
-          'Capacity: ' + refs.capacityErrorActionSelect.value,
-          'HTTP 429: ' + refs.http429ActionSelect.value,
-        ];
+        const protectionSummary = getErrorRetryControlRows().map(
+          ([label, enabledInput, maxRetriesInput, intervalInput]) =>
+            label + ': ' + (enabledInput.checked ? '开启' : '关闭') +
+              ' / ' + maxRetriesInput.value + ' 次 / ' + intervalInput.value + ' ms',
+        );
         if (refs.latencyGuardEnabledInput.checked) {
           protectionSummary.push('响应超时保护已启用');
         }
@@ -9088,6 +10895,31 @@ function buildManagementHtml() {
         refs.guardRetryAttemptsInput.value = String(config?.guard_retry_attempts ?? 5);
         refs.capacityErrorActionSelect.value = config?.capacity_error_action || 'retry_then_pass_through';
         refs.http429ActionSelect.value = config?.http_429_action || 'pass_through';
+        const capacityRetry = config?.capacity_retry || {};
+        refs.capacityRetryEnabledInput.checked = capacityRetry.enabled !== false;
+        refs.capacityRetryMaxRetriesInput.value = String(capacityRetry.max_retries ?? 5);
+        refs.capacityRetryIntervalMsInput.value = String(capacityRetry.interval_ms ?? 1000);
+        const http429Retry = config?.http_429_retry || {};
+        refs.http429RetryEnabledInput.checked = Boolean(http429Retry.enabled);
+        refs.http429RetryMaxRetriesInput.value = String(http429Retry.max_retries ?? 3);
+        refs.http429RetryIntervalMsInput.value = String(http429Retry.interval_ms ?? 1000);
+        const upstreamUnavailableRetry = config?.upstream_unavailable_retry || {};
+        refs.upstreamUnavailableRetryEnabledInput.checked = Boolean(upstreamUnavailableRetry.enabled);
+        refs.upstreamUnavailableRetryMaxRetriesInput.value = String(upstreamUnavailableRetry.max_retries ?? 3);
+        refs.upstreamUnavailableRetryIntervalMsInput.value = String(upstreamUnavailableRetry.interval_ms ?? 1000);
+        const http4xxRetry = config?.http_4xx_retry || {};
+        refs.http4xxRetryEnabledInput.checked = Boolean(http4xxRetry.enabled);
+        refs.http4xxRetryMaxRetriesInput.value = String(http4xxRetry.max_retries ?? 3);
+        refs.http4xxRetryIntervalMsInput.value = String(http4xxRetry.interval_ms ?? 1000);
+        const http5xxRetry = config?.http_5xx_retry || {};
+        refs.http5xxRetryEnabledInput.checked = Boolean(http5xxRetry.enabled);
+        refs.http5xxRetryMaxRetriesInput.value = String(http5xxRetry.max_retries ?? 3);
+        refs.http5xxRetryIntervalMsInput.value = String(http5xxRetry.interval_ms ?? 1000);
+        const errorMessageRetry = config?.error_message_retry || {};
+        refs.errorMessageRetryEnabledInput.checked = Boolean(errorMessageRetry.enabled);
+        refs.errorMessageRetryMaxRetriesInput.value = String(errorMessageRetry.max_retries ?? 3);
+        refs.errorMessageRetryIntervalMsInput.value = String(errorMessageRetry.interval_ms ?? 1000);
+        syncErrorRetryControlsFromForm();
         const latencyGuard = config?.latency_guard || {};
         refs.latencyGuardEnabledInput.checked = Boolean(latencyGuard.enabled);
         refs.firstProgressTimeoutMsInput.value = String(latencyGuard.first_progress_timeout_ms ?? 0);
@@ -9798,6 +11630,1137 @@ function buildManagementHtml() {
         renderProbeSamples(probe?.recent_samples || []);
       }
 
+      function formatRequestLinkTime(value) {
+        const parsed = new Date(value);
+        if (Number.isNaN(parsed.getTime())) {
+          return '-';
+        }
+        return parsed.toLocaleTimeString('zh-CN', { hour12: false });
+      }
+
+      function getRequestLinkStatusLabel(value) {
+        if (value === 'preparing') {
+          return '准备请求';
+        }
+        if (value === 'running') {
+          return '运行中';
+        }
+        if (value === 'completed') {
+          return '已请求完毕';
+        }
+        if (value === 'failed') {
+          return '请求失败';
+        }
+        return '状态未知';
+      }
+
+      // 成功以最终客户端 HTTP 为准；未知状态保守归入失败，避免异常记录丢失。
+      function getRequestLinkGroup(entry) {
+        const status = entry?.status;
+        if (status === 'preparing' || status === 'running') {
+          return 'active';
+        }
+        if (
+          status === 'completed' &&
+          Number.isInteger(entry?.client_http_status) &&
+          entry.client_http_status >= 200 &&
+          entry.client_http_status < 400
+        ) {
+          return 'success';
+        }
+        return 'failure';
+      }
+
+      function getRequestLinkInterceptLabel(value) {
+        if (value === 'pending') {
+          return '待判定';
+        }
+        if (value === 'not_intercepted') {
+          return '未拦截';
+        }
+        if (value === 'intercepted') {
+          return '已拦截';
+        }
+        if (value === 'recovered') {
+          return '已恢复';
+        }
+        return '未知';
+      }
+
+      function getRequestLinkRequestKindLabel(value) {
+        if (value === 'normal') {
+          return '普通请求';
+        }
+        if (value === 'context_compaction') {
+          return '上下文压缩请求';
+        }
+        return value ? '其他请求' : '-';
+      }
+
+      function getRequestLinkReasoningEffortLabel(value) {
+        const normalized = String(value || '').trim().toLowerCase();
+        return ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(normalized)
+          ? normalized
+          : value
+            ? '未知'
+            : '-';
+      }
+
+      function getRequestLinkFinalActionLabel(value) {
+        const labels = {
+          pending: '待处理',
+          passed: '已透传',
+          bypassed: '已旁路透传',
+          observe_only: '仅观察',
+          blocked: '已阻断',
+          request_rejected: '请求被拒绝',
+          upstream_fetch_failed: '上游连接失败',
+          gateway_error: '网关错误',
+          client_disconnected: '客户端已断开',
+          disconnect: '连接已断开',
+          upstream_stream_terminated: '上游流异常终止',
+          response_inspection_limit_exceeded: '响应检查超限',
+          response_inspection_limit_disconnected_after_forward: '响应检查超限，转发后断开',
+          timeout_disconnected_after_forward: '响应超时，转发后断开',
+          continuation_recovery: '续写恢复',
+          internal_retry: '内部重试',
+          first_progress_timeout_internal_retry: '首次响应进度超时后内部重试',
+          first_progress_timeout_returned_502: '首次响应进度超时并返回 502',
+          total_timeout_returned_502: '总超时并返回 502',
+          capacity_internal_retry: '容量错误后内部重试',
+          capacity_passed_through: '容量错误已透传',
+          capacity_returned_502: '容量错误并返回 502',
+          http_429_internal_retry: '请求过多后内部重试',
+          http_429_passed_through: '请求过多响应已透传',
+          http_429_returned_502: '请求过多并返回 502',
+          upstream_unavailable_internal_retry: '上游不可用后内部重试',
+          upstream_unavailable_passed_through: '上游不可用响应已透传',
+          upstream_unavailable_returned_502: '上游不可用并返回 502',
+          http_4xx_internal_retry: '4xx 响应后内部重试',
+          http_4xx_passed_through: '4xx 响应已透传',
+          http_4xx_returned_502: '4xx 响应并返回 502',
+          http_5xx_internal_retry: '5xx 响应后内部重试',
+          http_5xx_passed_through: '5xx 响应已透传',
+          http_5xx_returned_502: '5xx 响应并返回 502',
+          error_message_internal_retry: 'error.message 错误后内部重试',
+          error_message_passed_through: 'error.message 错误已透传',
+          error_message_returned_502: 'error.message 错误并返回 502',
+        };
+        return labels[value] || (value ? '未知动作' : '-');
+      }
+
+      function getRequestLinkStatusTone(value) {
+        if (value === 'completed') {
+          return 'success';
+        }
+        if (value === 'failed') {
+          return 'danger';
+        }
+        if (value === 'preparing') {
+          return 'warning';
+        }
+        return value === 'running' ? 'info' : 'neutral';
+      }
+
+      function getRequestLinkInterceptTone(value) {
+        if (value === 'not_intercepted' || value === 'recovered') {
+          return 'success';
+        }
+        if (value === 'intercepted') {
+          return 'danger';
+        }
+        return value === 'pending' ? 'warning' : 'neutral';
+      }
+
+      function getRequestLinkHttpTone(value) {
+        if (!Number.isInteger(value)) {
+          return 'neutral';
+        }
+        if (value >= 200 && value < 400) {
+          return 'success';
+        }
+        if (value >= 400) {
+          return 'danger';
+        }
+        return value >= 100 ? 'info' : 'neutral';
+      }
+
+      function getRequestLinkFinalActionTone(value) {
+        const normalized = String(value || '');
+        if (!normalized) {
+          return 'neutral';
+        }
+        if (normalized === 'pending') {
+          return 'warning';
+        }
+        if (
+          normalized === 'passed' ||
+          normalized === 'bypassed' ||
+          normalized === 'observe_only' ||
+          normalized === 'continuation_recovery'
+        ) {
+          return 'success';
+        }
+        if (normalized.includes('retry')) {
+          return 'warning';
+        }
+        if (
+          normalized.includes('failed') ||
+          normalized.includes('blocked') ||
+          normalized.includes('rejected') ||
+          normalized.includes('disconnected') ||
+          normalized.includes('terminated') ||
+          normalized.includes('returned_502') ||
+          normalized.includes('limit_exceeded') ||
+          normalized.includes('passed_through') ||
+          normalized === 'gateway_error' ||
+          normalized === 'disconnect'
+        ) {
+          return 'danger';
+        }
+        return 'neutral';
+      }
+
+      function getRequestLinkExemptReasonLabel(value) {
+        if (value === 'context_compaction') {
+          return '上下文压缩请求';
+        }
+        return value ? '其他豁免原因' : '-';
+      }
+
+      function formatRequestLinkTokenValue(value) {
+        return Number.isInteger(value) && value >= 0 ? String(value) : '-';
+      }
+
+      // 将 API 总输入转换为界面显示的非缓存输入。
+      function getRequestLinkDisplayedInputTokens(tokenDetails) {
+        const inputTokens = Number.isInteger(tokenDetails?.input_tokens) &&
+          tokenDetails.input_tokens >= 0
+          ? tokenDetails.input_tokens
+          : null;
+        if (inputTokens === null) {
+          return null;
+        }
+        const cachedInputTokens = Number.isInteger(tokenDetails?.cached_input_tokens) &&
+          tokenDetails.cached_input_tokens >= 0
+          ? tokenDetails.cached_input_tokens
+          : null;
+        return cachedInputTokens === null
+          ? inputTokens
+          : Math.max(0, inputTokens - cachedInputTokens);
+      }
+
+      function formatRequestLinkTps(value) {
+        return typeof value === 'number' && Number.isFinite(value)
+          ? value.toFixed(2) + ' t/s'
+          : '-';
+      }
+
+      // Token 标签只保留上游实际提供的字段。
+      function getRequestLinkTokenItems(tokenDetails) {
+        const tokens = tokenDetails || {};
+        const values = [
+          ['input', '输入', getRequestLinkDisplayedInputTokens(tokens), 'info'],
+          ['cached_input', '缓存输入', tokens.cached_input_tokens, 'success'],
+          ['cache_creation', '缓存创建', tokens.cache_creation_input_tokens, 'warning'],
+          ['reasoning', '推理', tokens.reasoning_tokens, 'info'],
+          ['output', '输出', tokens.output_tokens, 'success'],
+          ['total', '总计', tokens.total_tokens, 'neutral'],
+        ];
+        return values
+          .filter(([, , value]) => Number.isInteger(value) && value >= 0)
+          .map(([kind, label, value, tone]) => ({ kind, label, value, tone }));
+      }
+
+      function formatRequestLinkTokensChinese(tokenDetails) {
+        return getRequestLinkTokenItems(tokenDetails)
+          .map((item) => item.label + ' ' + String(item.value))
+          .join(' / ');
+      }
+
+      function formatRequestLinkTpsChinese(value) {
+        return typeof value === 'number' && Number.isFinite(value)
+          ? value.toFixed(2) + ' t/s'
+          : '-';
+      }
+
+      function formatRequestLinkDurationChinese(entry) {
+        let durationMs = typeof entry?.duration_ms === 'number' ? entry.duration_ms : null;
+        if (
+          durationMs === null &&
+          (entry?.status === 'preparing' || entry?.status === 'running')
+        ) {
+          const startedAtMs = new Date(entry?.started_at || entry?.at).getTime();
+          if (Number.isFinite(startedAtMs)) {
+            durationMs = Math.max(0, Date.now() - startedAtMs);
+          }
+        }
+        if (!Number.isFinite(durationMs)) {
+          return '-';
+        }
+        return durationMs < 1000
+          ? String(Math.round(durationMs)) + ' 毫秒'
+          : (durationMs / 1000).toFixed(durationMs < 10000 ? 1 : 0) + ' 秒';
+      }
+
+      function formatRequestLinkHttpChinese(entry) {
+        const clientStatus = Number.isInteger(entry?.client_http_status)
+          ? '客户端 ' + String(entry.client_http_status)
+          : null;
+        const upstreamStatus = Number.isInteger(entry?.upstream_http_status)
+          ? '上游 ' + String(entry.upstream_http_status)
+          : null;
+        return [clientStatus, upstreamStatus].filter(Boolean).join(' / ') || '-';
+      }
+
+      function formatRequestLinkDuration(entry) {
+        let durationMs = typeof entry?.duration_ms === 'number' ? entry.duration_ms : null;
+        if (
+          durationMs === null &&
+          (entry?.status === 'preparing' || entry?.status === 'running')
+        ) {
+          const startedAtMs = new Date(entry?.started_at || entry?.at).getTime();
+          if (Number.isFinite(startedAtMs)) {
+            durationMs = Math.max(0, Date.now() - startedAtMs);
+          }
+        }
+        if (!Number.isFinite(durationMs)) {
+          return '-';
+        }
+        return durationMs < 1000
+          ? String(Math.round(durationMs)) + ' ms'
+          : (durationMs / 1000).toFixed(durationMs < 10000 ? 1 : 0) + ' s';
+      }
+
+      function createRequestLinkCell(className, label, value) {
+        const cell = document.createElement('div');
+        cell.className = 'request-link-cell ' + className;
+        // 空摘要保留网格占位，但不渲染移动端字段标签。
+        if (value === '') {
+          cell.setAttribute('aria-hidden', 'true');
+          return cell;
+        }
+        const cellLabel = document.createElement('span');
+        cellLabel.className = 'request-link-cell-label';
+        cellLabel.textContent = label;
+        const cellValue = document.createElement('strong');
+        cellValue.textContent = value;
+        cell.append(cellLabel, cellValue);
+        return cell;
+      }
+
+      function createRequestLinkBadge(value, tone, className) {
+        const badge = document.createElement('span');
+        badge.className = 'request-link-badge' + (className ? ' ' + className : '');
+        badge.dataset.tone = tone || 'neutral';
+        badge.textContent = value === null || value === undefined || value === ''
+          ? '-'
+          : String(value);
+        return badge;
+      }
+
+      function createRequestLinkTokenBadges(tokenDetails) {
+        const badges = document.createElement('div');
+        badges.className = 'request-link-token-badges';
+        for (const item of getRequestLinkTokenItems(tokenDetails)) {
+          const badge = createRequestLinkBadge(
+            item.label + ' ' + String(item.value),
+            item.tone,
+            'request-link-token-badge',
+          );
+          badge.dataset.kind = item.kind;
+          badges.appendChild(badge);
+        }
+        return badges;
+      }
+
+      function createRequestLinkTokenCell(tokenDetails) {
+        const cell = document.createElement('div');
+        cell.className = 'request-link-cell request-link-token-cell';
+        const badges = createRequestLinkTokenBadges(tokenDetails);
+        if (badges.children.length === 0) {
+          cell.setAttribute('aria-hidden', 'true');
+          return cell;
+        }
+        const cellLabel = document.createElement('span');
+        cellLabel.className = 'request-link-cell-label';
+        cellLabel.textContent = 'Token 明细';
+        cell.append(cellLabel, badges);
+        return cell;
+      }
+
+      function createRequestLinkHttpBadges(entry) {
+        const badges = document.createElement('div');
+        badges.className = 'request-link-http-badges';
+        for (const [side, label, status] of [
+          ['client', '客户端', entry?.client_http_status],
+          ['upstream', '上游', entry?.upstream_http_status],
+        ]) {
+          if (!Number.isInteger(status)) {
+            continue;
+          }
+          const badge = createRequestLinkBadge(
+            label + ' ' + String(status),
+            getRequestLinkHttpTone(status),
+            'request-link-http-badge',
+          );
+          badge.dataset.side = side;
+          badges.appendChild(badge);
+        }
+        if (badges.children.length === 0) {
+          badges.classList.add('request-link-http-empty');
+          badges.textContent = '-';
+        }
+        return badges;
+      }
+
+      // 为列表状态码创建客户端和上游两个独立标签。
+      function createRequestLinkHttpCell(entry) {
+        const cell = document.createElement('div');
+        cell.className = 'request-link-cell request-link-http-cell';
+        const cellLabel = document.createElement('span');
+        cellLabel.className = 'request-link-cell-label';
+        cellLabel.textContent = '状态码';
+        const badges = createRequestLinkHttpBadges(entry);
+        cell.append(cellLabel, badges);
+        return cell;
+      }
+
+      // 三张表共用同一行结构，保持详情入口与摘要字段一致。
+      function createRequestLinkItem(entry) {
+        const item = document.createElement('li');
+        item.className = 'request-link-item';
+
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'request-link-button';
+        button.setAttribute('data-request-link-seq', String(entry?.seq ?? ''));
+        button.setAttribute(
+          'aria-label',
+          '查看请求 ' + String(entry?.seq ?? '-') + ' 的详细信息',
+        );
+
+        const statusCell = document.createElement('div');
+        statusCell.className = 'request-link-status-cell';
+        const status = document.createElement('span');
+        status.className = 'request-link-status';
+        status.dataset.state = String(entry?.status || 'unknown');
+        status.textContent = getRequestLinkStatusLabel(entry?.status);
+        statusCell.appendChild(status);
+
+        const requestMain = document.createElement('div');
+        requestMain.className = 'request-link-main';
+        const requestMainHead = document.createElement('div');
+        requestMainHead.className = 'request-link-main-head';
+        const time = document.createElement('time');
+        time.className = 'request-link-time';
+        time.dateTime = typeof entry?.at === 'string' ? entry.at : '';
+        time.title = entry?.at ? formatTimestamp(entry.at) : '-';
+        time.textContent = formatRequestLinkTime(entry?.at);
+
+        const method = document.createElement('span');
+        method.className = 'request-link-method';
+        method.textContent = String(entry?.method || '-');
+        const url = document.createElement('code');
+        url.className = 'request-link-url';
+        url.textContent = String(entry?.url || '-');
+        url.title = String(entry?.url || '-');
+        requestMainHead.append(method, time);
+        requestMain.append(url, requestMainHead);
+
+        const interceptCell = document.createElement('div');
+        interceptCell.className = 'request-link-intercept-cell';
+        const intercept = document.createElement('span');
+        intercept.className = 'request-link-intercept';
+        intercept.dataset.state = String(entry?.intercept_status || 'pending');
+        intercept.textContent = getRequestLinkInterceptLabel(entry?.intercept_status);
+        interceptCell.appendChild(intercept);
+
+        const attemptCount = Number.isInteger(entry?.attempt_count)
+          ? entry.attempt_count
+          : 0;
+        const retryCount = Number.isInteger(entry?.retry_count)
+          ? entry.retry_count
+          : 0;
+        const attemptText = retryCount > 0
+          ? String(attemptCount) + ' / R' + String(retryCount)
+          : String(attemptCount);
+
+        button.append(
+          requestMain,
+          statusCell,
+          interceptCell,
+          createRequestLinkHttpCell(entry),
+          createRequestLinkCell('request-link-attempt-cell', '尝试', attemptText),
+          createRequestLinkTokenCell(entry?.token_details),
+          createRequestLinkCell(
+            'request-link-tps-cell',
+            '输出速率',
+            formatRequestLinkTpsChinese(entry?.output_tps),
+          ),
+          createRequestLinkCell(
+            'request-link-duration-cell',
+            '耗时',
+            formatRequestLinkDurationChinese(entry),
+          ),
+        );
+
+        item.appendChild(button);
+        return item;
+      }
+
+      function renderRequestLinks(payload) {
+        if (
+          !refs.requestLinksMeta ||
+          !refs.requestLinksTables ||
+          !refs.requestLinksActiveList ||
+          !refs.requestLinksSuccessList ||
+          !refs.requestLinksFailureList
+        ) {
+          return;
+        }
+        const entries = Array.isArray(payload?.entries)
+          ? payload.entries.slice().reverse()
+          : [];
+        const requestLinkGroups = {
+          active: {
+            list: refs.requestLinksActiveList,
+            count: refs.requestLinksActiveCount,
+            emptyText: '当前没有正在请求。',
+            entries: [],
+          },
+          success: {
+            list: refs.requestLinksSuccessList,
+            count: refs.requestLinksSuccessCount,
+            emptyText: '当前没有成功请求。',
+            entries: [],
+          },
+          failure: {
+            list: refs.requestLinksFailureList,
+            count: refs.requestLinksFailureCount,
+            emptyText: '当前没有失败请求。',
+            entries: [],
+          },
+        };
+
+        for (const entry of entries) {
+          requestLinkGroups[getRequestLinkGroup(entry)].entries.push(entry);
+        }
+
+        if (refs.requestLinksActiveProxyCount) {
+          refs.requestLinksActiveProxyCount.textContent = String(requestLinkGroups.active.entries.length);
+        }
+
+        for (const group of Object.values(requestLinkGroups)) {
+          group.list.textContent = '';
+          if (group.count) {
+            group.count.textContent = String(group.entries.length);
+          }
+          if (group.entries.length === 0) {
+            const emptyItem = document.createElement('li');
+            emptyItem.className = 'request-link-empty';
+            emptyItem.textContent = group.emptyText;
+            group.list.appendChild(emptyItem);
+            continue;
+          }
+          for (const entry of group.entries) {
+            group.list.appendChild(createRequestLinkItem(entry));
+          }
+        }
+
+        const totalEntries = Number.isInteger(payload?.total_entries)
+          ? payload.total_entries
+          : entries.length;
+        const latestSeq = Number.isInteger(payload?.latest_seq)
+          ? payload.latest_seq
+          : 0;
+        refs.requestLinksMeta.removeAttribute('data-tone');
+        refs.requestLinksMeta.textContent =
+          '已保留 ' +
+          String(totalEntries) +
+          ' 条请求，当前显示最近 ' +
+          String(entries.length) +
+          ' 条；正在请求 ' +
+          String(requestLinkGroups.active.entries.length) +
+          '，成功 ' +
+          String(requestLinkGroups.success.entries.length) +
+          '，失败 ' +
+          String(requestLinkGroups.failure.entries.length) +
+          '，最新序号 ' +
+          String(latestSeq) +
+          '。';
+      }
+
+      function appendRequestLinkDetailPair(grid, label, value, options) {
+        const pair = document.createElement('div');
+        pair.className = 'request-link-detail-pair';
+        if (options?.span) {
+          pair.dataset.span = String(options.span);
+        }
+        const term = document.createElement('dt');
+        term.textContent = label;
+        const description = document.createElement('dd');
+        if (options?.kind === 'http') {
+          description.dataset.display = 'badges';
+          description.appendChild(createRequestLinkHttpBadges(value));
+        } else if (options?.badge) {
+          description.dataset.display = 'badges';
+          description.appendChild(createRequestLinkBadge(value, options?.tone));
+        } else {
+          description.textContent = value === null || value === undefined || value === ''
+            ? '-'
+            : String(value);
+        }
+        if (options?.mono) {
+          description.dataset.mono = 'true';
+        }
+        pair.append(term, description);
+        grid.appendChild(pair);
+      }
+
+      function createRequestLinkDetailSection(title, fields) {
+        const section = document.createElement('section');
+        section.className = 'request-link-detail-section';
+        const heading = document.createElement('h4');
+        heading.textContent = title;
+        const grid = document.createElement('dl');
+        grid.className = 'request-link-detail-grid';
+        for (const field of fields) {
+          appendRequestLinkDetailPair(grid, field.label, field.value, field);
+        }
+        section.append(heading, grid);
+        return section;
+      }
+
+      // 只格式化详情页的展示文本，不改写管理 API 返回的原始正文。
+      function formatRequestLinkContentText(content) {
+        const rawText = typeof content?.text === 'string' ? content.text : '';
+        if (!rawText || content?.binary) {
+          return rawText;
+        }
+        const contentType = String(content?.content_type || '').toLowerCase();
+        const parseJson = (value) => {
+          try {
+            return { ok: true, value: JSON.parse(value) };
+          } catch {
+            return { ok: false, value: null };
+          }
+        };
+        if (contentType.includes('event-stream') || /^(?:event:|data:)/m.test(rawText)) {
+          const formatEventLines = (eventLines) => {
+            const dataLines = [];
+            for (let index = 0; index < eventLines.length; index += 1) {
+              const match = eventLines[index].match(/^(\\s*)data:(?: ?)(.*)$/);
+              if (match) {
+                dataLines.push({ index, indent: match[1], value: match[2] });
+              }
+            }
+            if (dataLines.length === 0) {
+              return eventLines;
+            }
+            const firstIndex = dataLines[0].index;
+            const lastIndex = dataLines[dataLines.length - 1].index;
+            if (lastIndex - firstIndex + 1 !== dataLines.length) {
+              return eventLines;
+            }
+            const payload = dataLines.map((line) => line.value).join('\\n');
+            const normalizedPayload = payload.trim();
+            if (!normalizedPayload || normalizedPayload === '[DONE]') {
+              return eventLines;
+            }
+            const parsed = parseJson(payload);
+            if (!parsed.ok) {
+              return eventLines;
+            }
+            const prefix = dataLines[0].indent + 'data: ';
+            const formattedDataLines = JSON.stringify(parsed.value, null, 2)
+              .split('\\n')
+              .map((part) => prefix + part);
+            return [
+              ...eventLines.slice(0, firstIndex),
+              ...formattedDataLines,
+              ...eventLines.slice(lastIndex + 1),
+            ];
+          };
+          const formattedLines = [];
+          let eventLines = [];
+          for (const line of rawText.split(/\\r?\\n/)) {
+            if (line.length === 0) {
+              formattedLines.push(...formatEventLines(eventLines), line);
+              eventLines = [];
+              continue;
+            }
+            eventLines.push(line);
+          }
+          formattedLines.push(...formatEventLines(eventLines));
+          return formattedLines.join('\\n');
+        }
+        const mayBeJson = contentType.includes('json') || /^[\\s]*[\\[{]/.test(rawText);
+        if (!mayBeJson) {
+          return rawText;
+        }
+        const parsed = parseJson(rawText);
+        return parsed.ok ? JSON.stringify(parsed.value, null, 2) : rawText;
+      }
+
+      function createRequestLinkContentSection(title, content, emptyText, scrollKey) {
+        const section = document.createElement('section');
+        section.className = 'request-link-detail-section';
+        const heading = document.createElement('h4');
+        heading.textContent = title;
+        section.appendChild(heading);
+        if (!content || typeof content !== 'object') {
+          const empty = document.createElement('p');
+          empty.className = 'request-link-content-empty';
+          empty.textContent = emptyText;
+          section.appendChild(empty);
+          return section;
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'request-link-content-meta';
+        const metaParts = [
+          content.content_type || '内容类型未知',
+          Number.isInteger(content.byte_length)
+            ? String(content.byte_length) + ' 字节'
+            : '大小未知',
+          content.complete ? '内容已完整接收' : '内容尚未完整结束',
+          '未脱敏内容',
+        ];
+        if (content.truncated) {
+          metaParts.push('内容已截断');
+        }
+        if (content.binary) {
+          metaParts.push('二进制内容');
+        }
+        for (const value of metaParts) {
+          const item = document.createElement('span');
+          item.textContent = value;
+          meta.appendChild(item);
+        }
+
+        const viewer = document.createElement('pre');
+        viewer.className = 'request-link-content-viewer';
+        viewer.dataset.requestLinkScrollKey = scrollKey;
+        const formattedText = formatRequestLinkContentText(content);
+        viewer.textContent = formattedText.length > 0
+          ? formattedText
+          : '（空内容）';
+        section.append(meta, viewer);
+        return section;
+      }
+
+      function captureRequestLinkDetailScrollState(container) {
+        const state = {
+          scrollTop: Number.isFinite(container?.scrollTop) ? container.scrollTop : 0,
+          scrollLeft: Number.isFinite(container?.scrollLeft) ? container.scrollLeft : 0,
+          children: {},
+        };
+        const scrollNodes = container?.querySelectorAll?.('[data-request-link-scroll-key]') || [];
+        for (const node of scrollNodes) {
+          const key = node?.dataset?.requestLinkScrollKey;
+          if (!key) {
+            continue;
+          }
+          state.children[key] = {
+            scrollTop: Number.isFinite(node.scrollTop) ? node.scrollTop : 0,
+            scrollLeft: Number.isFinite(node.scrollLeft) ? node.scrollLeft : 0,
+          };
+        }
+        return state;
+      }
+
+      function restoreRequestLinkDetailScrollState(container, state) {
+        if (!container || !state) {
+          return;
+        }
+        container.scrollTop = Number.isFinite(state.scrollTop) ? state.scrollTop : 0;
+        container.scrollLeft = Number.isFinite(state.scrollLeft) ? state.scrollLeft : 0;
+        const scrollNodes = container.querySelectorAll?.('[data-request-link-scroll-key]') || [];
+        for (const node of scrollNodes) {
+          const key = node?.dataset?.requestLinkScrollKey;
+          const childState = key ? state.children?.[key] : null;
+          if (!childState) {
+            continue;
+          }
+          node.scrollTop = Number.isFinite(childState.scrollTop) ? childState.scrollTop : 0;
+          node.scrollLeft = Number.isFinite(childState.scrollLeft) ? childState.scrollLeft : 0;
+        }
+      }
+
+      function buildRequestLinkAttemptTable(entry) {
+        const section = document.createElement('section');
+        section.className = 'request-link-detail-section';
+        const heading = document.createElement('h4');
+        const attemptCount = Array.isArray(entry?.attempts) ? entry.attempts.length : 0;
+        const truncatedCount = Number.isInteger(entry?.attempts_truncated_count)
+          ? entry.attempts_truncated_count
+          : 0;
+        heading.textContent = '尝试明细 (' + String(attemptCount) + ')' +
+          (truncatedCount > 0 ? '，另有 ' + String(truncatedCount) + ' 条已省略' : '');
+        section.appendChild(heading);
+        if (attemptCount === 0) {
+          const empty = document.createElement('p');
+          empty.className = 'request-link-detail-loading';
+          empty.textContent = '该请求尚未派发到上游。';
+          section.appendChild(empty);
+          return section;
+        }
+
+        const wrap = document.createElement('div');
+        wrap.className = 'request-link-attempt-wrap';
+        wrap.dataset.requestLinkScrollKey = 'attempts';
+        const table = document.createElement('table');
+        table.className = 'request-link-attempt-table';
+        const head = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        for (const label of [
+          '序号',
+          '状态',
+          '上游开始时间',
+          '状态码',
+          '拦截结果',
+          'Token 明细',
+          '输出速率',
+          '最终动作',
+          '耗时',
+          '错误代码',
+        ]) {
+          const cell = document.createElement('th');
+          cell.scope = 'col';
+          cell.textContent = label;
+          headRow.appendChild(cell);
+        }
+        head.appendChild(headRow);
+        const body = document.createElement('tbody');
+        for (const attempt of entry.attempts) {
+          const row = document.createElement('tr');
+          const blockedByGateway = attempt?.blocked_by_gateway;
+          const interceptLabel = blockedByGateway === true
+            ? '已拦截'
+            : blockedByGateway === false
+              ? '未拦截'
+              : '待判定';
+          const errorValue = attempt?.failure_summary?.code ||
+            attempt?.failure_summary?.message ||
+            '-';
+          const values = [
+            { value: Number.isInteger(attempt?.attempt_number) ? String(attempt.attempt_number) : '-' },
+            {
+              kind: 'badge',
+              value: attempt?.status === 'running' ? '运行中' : '已完成',
+              tone: attempt?.status === 'running' ? 'info' : 'success',
+            },
+            { value: formatTimestamp(attempt?.upstream_fetch_started_at) },
+            { kind: 'http', value: attempt },
+            {
+              kind: 'badge',
+              value: interceptLabel,
+              tone: blockedByGateway === true
+                ? 'danger'
+                : blockedByGateway === false
+                  ? 'success'
+                  : 'warning',
+            },
+            { kind: 'tokens', value: attempt },
+            {
+              kind: 'badge',
+              value: formatRequestLinkTpsChinese(attempt?.output_tps),
+              tone: Number.isFinite(attempt?.output_tps) ? 'info' : 'neutral',
+            },
+            {
+              kind: 'badge',
+              value: getRequestLinkFinalActionLabel(attempt?.final_action),
+              tone: getRequestLinkFinalActionTone(attempt?.final_action),
+            },
+            { kind: 'badge', value: formatRequestLinkDurationChinese(attempt), tone: 'neutral' },
+            {
+              kind: 'badge',
+              value: errorValue,
+              tone: errorValue === '-' ? 'neutral' : 'danger',
+            },
+          ];
+          for (const descriptor of values) {
+            const cell = document.createElement('td');
+            if (descriptor.kind === 'http') {
+              cell.appendChild(createRequestLinkHttpBadges(descriptor.value));
+            } else if (descriptor.kind === 'tokens') {
+              const tokenBadges = createRequestLinkTokenBadges(descriptor.value);
+              if (tokenBadges.children.length === 0) {
+                cell.setAttribute('aria-hidden', 'true');
+              } else {
+                cell.appendChild(tokenBadges);
+              }
+            } else if (descriptor.kind === 'badge') {
+              cell.appendChild(createRequestLinkBadge(descriptor.value, descriptor.tone));
+            } else {
+              cell.textContent = descriptor.value;
+            }
+            row.appendChild(cell);
+          }
+          body.appendChild(row);
+        }
+        table.append(head, body);
+        wrap.appendChild(table);
+        section.appendChild(wrap);
+        return section;
+      }
+
+      function renderRequestLinkDetail(entry) {
+        if (!refs.requestLinkDetailBody) {
+          return;
+        }
+        const scrollState = captureRequestLinkDetailScrollState(refs.requestLinkDetailBody);
+        refs.requestLinkDetailTitle.textContent = '请求序号 ' + String(entry?.seq ?? '-');
+        refs.requestLinkDetailMeta.textContent =
+          getRequestLinkStatusLabel(entry?.status) + ' · ' +
+          String(entry?.method || '-') + ' · ' +
+          formatTimestamp(entry?.started_at || entry?.at);
+        refs.requestLinkDetailBody.textContent = '';
+        refs.requestLinkDetailBody.append(
+          createRequestLinkDetailSection('请求信息', [
+            { label: '网关请求编号', value: entry?.gateway_request_id, span: 2, mono: true },
+            {
+              label: '请求状态',
+              value: getRequestLinkStatusLabel(entry?.status),
+              badge: true,
+              tone: getRequestLinkStatusTone(entry?.status),
+            },
+            {
+              label: '请求类型',
+              value: getRequestLinkRequestKindLabel(entry?.request_kind),
+              badge: true,
+              tone: 'neutral',
+            },
+            { label: '请求方法', value: entry?.method, mono: true, badge: true, tone: 'info' },
+            { label: '请求模型', value: entry?.model || '-' },
+            { label: '上游模型', value: entry?.upstream_model || '-' },
+            {
+              label: '推理强度',
+              value: getRequestLinkReasoningEffortLabel(entry?.reasoning_effort),
+              badge: true,
+              tone: 'warning',
+            },
+            {
+              label: '流式请求',
+              value: entry?.is_streaming === null ? '-' : entry.is_streaming ? '是' : '否',
+              badge: true,
+              tone: entry?.is_streaming ? 'info' : 'neutral',
+            },
+            {
+              label: '启用检查',
+              value: entry?.inspection_enabled === null ? '-' : entry.inspection_enabled ? '是' : '否',
+              badge: true,
+              tone: entry?.inspection_enabled ? 'success' : 'warning',
+            },
+            {
+              label: '请求体大小（字节）',
+              value: Number.isInteger(entry?.body_bytes) ? String(entry.body_bytes) : '-',
+              badge: true,
+              tone: 'neutral',
+            },
+            { label: '脱敏请求地址', value: entry?.url, span: 4, mono: true },
+          ]),
+          createRequestLinkContentSection(
+            '请求内容',
+            entry?.request_content,
+            '请求正文尚未读取、已被拒绝或不可用。',
+            'request',
+          ),
+          createRequestLinkDetailSection('生命周期与结果', [
+            { label: '开始时间', value: formatTimestamp(entry?.started_at) },
+            { label: '最后更新', value: formatTimestamp(entry?.updated_at) },
+            { label: '完成时间', value: formatTimestamp(entry?.completed_at) },
+            { label: '总耗时', value: formatRequestLinkDurationChinese(entry), badge: true, tone: 'neutral' },
+            { label: '上游尝试次数', value: entry?.attempt_count ?? 0, badge: true, tone: 'info' },
+            { label: '内部重试次数', value: entry?.retry_count ?? 0, badge: true, tone: entry?.retry_count > 0 ? 'warning' : 'neutral' },
+            { label: '客户端 / 上游状态码', value: entry, kind: 'http' },
+            {
+              label: '最终动作',
+              value: getRequestLinkFinalActionLabel(entry?.final_action),
+              badge: true,
+              tone: getRequestLinkFinalActionTone(entry?.final_action),
+            },
+            {
+              label: '拦截结果',
+              value: getRequestLinkInterceptLabel(entry?.intercept_status),
+              badge: true,
+              tone: getRequestLinkInterceptTone(entry?.intercept_status),
+            },
+            {
+              label: '曾命中规则',
+              value: entry?.matched_current_rule ? '是' : '否',
+              badge: true,
+              tone: entry?.matched_current_rule ? 'warning' : 'neutral',
+            },
+            {
+              label: '最终尝试被拦截',
+              value: entry?.final_intercepted === null ? '-' : entry.final_intercepted ? '是' : '否',
+              badge: true,
+              tone: entry?.final_intercepted === true
+                ? 'danger'
+                : entry?.final_intercepted === false
+                  ? 'success'
+                  : 'neutral',
+            },
+            {
+              label: '拦截豁免原因',
+              value: getRequestLinkExemptReasonLabel(entry?.intercept_exempt_reason),
+              badge: true,
+              tone: entry?.intercept_exempt_reason ? 'warning' : 'neutral',
+            },
+          ]),
+          createRequestLinkDetailSection('Token 与输出速率', [
+            { label: '输入 Token（不含缓存）', value: formatRequestLinkTokenValue(getRequestLinkDisplayedInputTokens(entry?.token_details)), badge: true, tone: 'info' },
+            { label: '缓存输入 Token', value: formatRequestLinkTokenValue(entry?.token_details?.cached_input_tokens), badge: true, tone: 'success' },
+            { label: '缓存创建 Token', value: formatRequestLinkTokenValue(entry?.token_details?.cache_creation_input_tokens), badge: true, tone: 'warning' },
+            { label: '推理 Token（上游 usage）', value: formatRequestLinkTokenValue(entry?.token_details?.reasoning_tokens), badge: true, tone: 'info' },
+            { label: '输出 Token', value: formatRequestLinkTokenValue(entry?.token_details?.output_tokens), badge: true, tone: 'success' },
+            { label: '总 Token', value: formatRequestLinkTokenValue(entry?.token_details?.total_tokens), badge: true, tone: 'neutral' },
+            { label: '每秒输出 Token 数', value: formatRequestLinkTpsChinese(entry?.output_tps), badge: true, tone: Number.isFinite(entry?.output_tps) ? 'info' : 'neutral' },
+            { label: '每秒可见输出 Token 数', value: formatRequestLinkTpsChinese(entry?.visible_output_tps), badge: true, tone: Number.isFinite(entry?.visible_output_tps) ? 'info' : 'neutral' },
+            { label: '推理折算后每秒 Token 数', value: formatRequestLinkTpsChinese(entry?.reasoning_adjusted_tps), badge: true, tone: Number.isFinite(entry?.reasoning_adjusted_tps) ? 'info' : 'neutral' },
+            { label: '累计范围', value: '所有已完成的上游尝试', badge: true, tone: 'neutral' },
+          ]),
+        );
+        if (entry?.failure_summary) {
+          refs.requestLinkDetailBody.appendChild(
+            createRequestLinkDetailSection('失败信息', [
+              { label: '错误类型', value: entry.failure_summary.type || '-', span: 2, badge: true, tone: 'danger' },
+              { label: '错误代码', value: entry.failure_summary.code || '-', span: 2, mono: true, badge: true, tone: 'danger' },
+            ]),
+          );
+        }
+        refs.requestLinkDetailBody.appendChild(
+          createRequestLinkContentSection(
+            '返回内容',
+            entry?.response_content,
+            entry?.status === 'preparing' || entry?.status === 'running'
+              ? '返回内容尚未产生。'
+              : '该请求没有可展示的返回正文。',
+            'response',
+          ),
+        );
+        refs.requestLinkDetailBody.appendChild(buildRequestLinkAttemptTable(entry));
+        restoreRequestLinkDetailScrollState(refs.requestLinkDetailBody, scrollState);
+      }
+
+      async function loadRequestLinkDetail(seq, options) {
+        if (!refs.requestLinkDetailBody || !Number.isSafeInteger(seq)) {
+          return;
+        }
+        const loadSequence = requestLinkDetailLoadSequence + 1;
+        requestLinkDetailLoadSequence = loadSequence;
+        if (options?.showLoading) {
+          refs.requestLinkDetailTitle.textContent = '请求序号 ' + String(seq);
+          refs.requestLinkDetailMeta.textContent = '正在读取...';
+          refs.requestLinkDetailBody.textContent = '';
+          const loading = document.createElement('p');
+          loading.className = 'request-link-detail-loading';
+          loading.textContent = '正在读取请求详情...';
+          refs.requestLinkDetailBody.appendChild(loading);
+        }
+        try {
+          const detailUrl = new URL(
+            ui.requestLinksPath + '/' + encodeURIComponent(String(seq)),
+            window.location.origin,
+          );
+          const response = await fetch(detailUrl.toString(), { cache: 'no-store' });
+          const payload = await response.json();
+          if (!response.ok || payload?.ok !== true) {
+            throw new Error(payload?.error?.message || '读取请求详情失败');
+          }
+          if (loadSequence !== requestLinkDetailLoadSequence || openRequestLinkDetailSeq !== seq) {
+            return;
+          }
+          renderRequestLinkDetail(payload.entry);
+        } catch (error) {
+          if (loadSequence !== requestLinkDetailLoadSequence || openRequestLinkDetailSeq !== seq) {
+            return;
+          }
+          refs.requestLinkDetailMeta.textContent = '读取失败';
+          refs.requestLinkDetailBody.textContent = '';
+          const errorMessage = document.createElement('p');
+          errorMessage.className = 'request-link-detail-error';
+          errorMessage.textContent = error?.message || String(error);
+          refs.requestLinkDetailBody.appendChild(errorMessage);
+        }
+      }
+
+      function openRequestLinkDetail(seq) {
+        if (!refs.requestLinkDetailDialog || !Number.isSafeInteger(seq)) {
+          return;
+        }
+        openRequestLinkDetailSeq = seq;
+        if (!refs.requestLinkDetailDialog.open) {
+          if (typeof refs.requestLinkDetailDialog.showModal === 'function') {
+            refs.requestLinkDetailDialog.showModal();
+          } else {
+            refs.requestLinkDetailDialog.setAttribute('open', '');
+          }
+        }
+        void loadRequestLinkDetail(seq, { showLoading: true });
+      }
+
+      async function loadRequestLinks() {
+        if (!refs.requestLinksMeta || !refs.requestLinksTables) {
+          return;
+        }
+        const url = new URL(ui.requestLinksPath, window.location.origin);
+        url.searchParams.set('limit', String(requestLinksLimit));
+        try {
+          const response = await fetch(url.toString(), { cache: 'no-store' });
+          const payload = await response.json();
+          if (!response.ok || payload?.ok !== true) {
+            throw new Error(payload?.error?.message || '读取请求链接失败');
+          }
+          renderRequestLinks(payload);
+          if (
+            Number.isSafeInteger(openRequestLinkDetailSeq) &&
+            refs.requestLinkDetailDialog?.open
+          ) {
+            void loadRequestLinkDetail(openRequestLinkDetailSeq, { showLoading: false });
+          }
+        } catch (error) {
+          refs.requestLinksMeta.setAttribute('data-tone', 'error');
+          refs.requestLinksMeta.textContent =
+            '读取请求链接失败：' + (error?.message || String(error));
+        }
+      }
+
+      function applyRequestLinksLimit() {
+        if (!refs.requestLinksLimitInput) {
+          return;
+        }
+        if (
+          requestLinksLimitApplyTimer &&
+          typeof window.clearTimeout === 'function'
+        ) {
+          window.clearTimeout(requestLinksLimitApplyTimer);
+          requestLinksLimitApplyTimer = null;
+        }
+        const nextLimit = normalizeRequestLinksLimit(
+          refs.requestLinksLimitInput.value,
+        );
+        const limitChanged = nextLimit !== requestLinksLimit;
+        requestLinksLimit = nextLimit;
+        refs.requestLinksLimitInput.value = String(requestLinksLimit);
+        storeRequestLinksLimit(requestLinksLimit);
+        if (limitChanged) {
+          void loadRequestLinks();
+        }
+      }
+
+      function scheduleRequestLinksLimitApply() {
+        if (requestLinksLimitApplyTimer && typeof window.clearTimeout === 'function') {
+          window.clearTimeout(requestLinksLimitApplyTimer);
+        }
+        requestLinksLimitApplyTimer = window.setTimeout(() => {
+          requestLinksLimitApplyTimer = null;
+          applyRequestLinksLimit();
+        }, 250);
+      }
+
       function renderLogs(payload, replaceAll) {
         const entries = Array.isArray(payload?.entries) ? payload.entries : [];
         const rendered = entries
@@ -9899,8 +12862,36 @@ function buildManagementHtml() {
               ...interceptPayload,
               non_stream_status_code: Number.parseInt(refs.statusCodeInput.value, 10),
               guard_retry_attempts: Number.parseInt(refs.guardRetryAttemptsInput.value, 10),
-              capacity_error_action: refs.capacityErrorActionSelect.value,
-              http_429_action: refs.http429ActionSelect.value,
+              capacity_retry: {
+                enabled: refs.capacityRetryEnabledInput.checked,
+                max_retries: Number.parseInt(refs.capacityRetryMaxRetriesInput.value, 10),
+                interval_ms: Number.parseInt(refs.capacityRetryIntervalMsInput.value, 10),
+              },
+              http_429_retry: {
+                enabled: refs.http429RetryEnabledInput.checked,
+                max_retries: Number.parseInt(refs.http429RetryMaxRetriesInput.value, 10),
+                interval_ms: Number.parseInt(refs.http429RetryIntervalMsInput.value, 10),
+              },
+              upstream_unavailable_retry: {
+                enabled: refs.upstreamUnavailableRetryEnabledInput.checked,
+                max_retries: Number.parseInt(refs.upstreamUnavailableRetryMaxRetriesInput.value, 10),
+                interval_ms: Number.parseInt(refs.upstreamUnavailableRetryIntervalMsInput.value, 10),
+              },
+              http_4xx_retry: {
+                enabled: refs.http4xxRetryEnabledInput.checked,
+                max_retries: Number.parseInt(refs.http4xxRetryMaxRetriesInput.value, 10),
+                interval_ms: Number.parseInt(refs.http4xxRetryIntervalMsInput.value, 10),
+              },
+              http_5xx_retry: {
+                enabled: refs.http5xxRetryEnabledInput.checked,
+                max_retries: Number.parseInt(refs.http5xxRetryMaxRetriesInput.value, 10),
+                interval_ms: Number.parseInt(refs.http5xxRetryIntervalMsInput.value, 10),
+              },
+              error_message_retry: {
+                enabled: refs.errorMessageRetryEnabledInput.checked,
+                max_retries: Number.parseInt(refs.errorMessageRetryMaxRetriesInput.value, 10),
+                interval_ms: Number.parseInt(refs.errorMessageRetryIntervalMsInput.value, 10),
+              },
               latency_guard: {
                 enabled: refs.latencyGuardEnabledInput.checked,
                 first_progress_timeout_ms: Number.parseInt(refs.firstProgressTimeoutMsInput.value, 10),
@@ -9997,11 +12988,41 @@ function buildManagementHtml() {
         await loadStatus({ refreshForm: false });
         await loadReasoningBehavior();
         await loadLatestHistoricalImport();
+        await loadRequestLinks();
         await loadLogs(true);
       }
 
       refs.form.addEventListener('submit', saveConfig);
       applyTheme(getStoredTheme());
+      if (refs.requestLinksLimitInput) {
+        requestLinksLimit = getStoredRequestLinksLimit();
+        refs.requestLinksLimitInput.value = String(requestLinksLimit);
+        refs.requestLinksLimitInput.addEventListener('input', scheduleRequestLinksLimitApply);
+        refs.requestLinksLimitInput.addEventListener('change', applyRequestLinksLimit);
+      }
+      if (refs.requestLinksTables) {
+        refs.requestLinksTables.addEventListener('click', (event) => {
+          const trigger = event.target?.closest?.('[data-request-link-seq]');
+          if (!trigger || !refs.requestLinksTables.contains(trigger)) {
+            return;
+          }
+          const seq = Number(trigger.getAttribute('data-request-link-seq'));
+          if (Number.isSafeInteger(seq) && seq > 0) {
+            openRequestLinkDetail(seq);
+          }
+        });
+      }
+      if (refs.requestLinkDetailDialog) {
+        refs.requestLinkDetailDialog.addEventListener('close', () => {
+          openRequestLinkDetailSeq = null;
+          requestLinkDetailLoadSequence += 1;
+        });
+        refs.requestLinkDetailDialog.addEventListener('click', (event) => {
+          if (event.target === refs.requestLinkDetailDialog) {
+            refs.requestLinkDetailDialog.close();
+          }
+        });
+      }
       if (refs.themeToggleButton) {
         refs.themeToggleButton.addEventListener('click', toggleTheme);
       }
@@ -10014,8 +13035,24 @@ function buildManagementHtml() {
         refs.streamActionContinuationRecoveryInput,
         refs.statusCodeInput,
         refs.guardRetryAttemptsInput,
-        refs.capacityErrorActionSelect,
-        refs.http429ActionSelect,
+        refs.capacityRetryEnabledInput,
+        refs.capacityRetryMaxRetriesInput,
+        refs.capacityRetryIntervalMsInput,
+        refs.http429RetryEnabledInput,
+        refs.http429RetryMaxRetriesInput,
+        refs.http429RetryIntervalMsInput,
+        refs.upstreamUnavailableRetryEnabledInput,
+        refs.upstreamUnavailableRetryMaxRetriesInput,
+        refs.upstreamUnavailableRetryIntervalMsInput,
+        refs.http4xxRetryEnabledInput,
+        refs.http4xxRetryMaxRetriesInput,
+        refs.http4xxRetryIntervalMsInput,
+        refs.http5xxRetryEnabledInput,
+        refs.http5xxRetryMaxRetriesInput,
+        refs.http5xxRetryIntervalMsInput,
+        refs.errorMessageRetryEnabledInput,
+        refs.errorMessageRetryMaxRetriesInput,
+        refs.errorMessageRetryIntervalMsInput,
         refs.latencyGuardEnabledInput,
         refs.firstProgressTimeoutMsInput,
         refs.firstProgressActionSelect,
@@ -10027,6 +13064,16 @@ function buildManagementHtml() {
       refs.reasoningMatchModeSelect.addEventListener('change', syncReasoningMatchModeFromForm);
       refs.interceptRuleModeSelect.addEventListener('change', syncInterceptRuleModeFromForm);
       refs.latencyGuardEnabledInput.addEventListener('change', syncLatencyGuardControlsFromForm);
+      for (const retryEnabledInput of [
+        refs.capacityRetryEnabledInput,
+        refs.http429RetryEnabledInput,
+        refs.upstreamUnavailableRetryEnabledInput,
+        refs.http4xxRetryEnabledInput,
+        refs.http5xxRetryEnabledInput,
+        refs.errorMessageRetryEnabledInput,
+      ]) {
+        retryEnabledInput.addEventListener('change', syncErrorRetryControlsFromForm);
+      }
       refs.interceptStreamingInput.addEventListener('change', () => {
         syncInterceptModeValueFromForm();
         syncPolicySummaryFromForm();
@@ -10144,6 +13191,7 @@ function buildManagementHtml() {
       loadStatus({ refreshForm: true })
         .then(() => loadReasoningBehavior())
         .then(() => loadLatestHistoricalImport())
+        .then(() => loadRequestLinks())
         .then(() => loadLogs(false))
         .then(() => {
           pollTimer = window.setInterval(() => {
@@ -10491,6 +13539,65 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     return true;
   }
 
+  if (pathname.startsWith(`${REQUEST_LINKS_API_PATH}/`)) {
+    if (req.method !== "GET") {
+      res.setHeader("allow", "GET");
+      jsonResponse(res, 405, {
+        ok: false,
+        error: {
+          type: "method_not_allowed",
+          code: "request_link_method_not_allowed",
+          message: "请求详情只支持 GET。",
+        },
+      });
+      return true;
+    }
+    const rawSeq = pathname.slice(REQUEST_LINKS_API_PATH.length + 1);
+    const seq = /^\d+$/.test(rawSeq) ? Number(rawSeq) : null;
+    const entry = Number.isSafeInteger(seq)
+      ? runtime.monitor.request_link_entries.find((candidate) => candidate.seq === seq)
+      : null;
+    if (!entry) {
+      jsonResponse(res, 404, {
+        ok: false,
+        error: {
+          type: "not_found",
+          code: "request_link_not_found",
+          message: "未找到该请求详情，记录可能已超过最近 100 条保留范围。",
+        },
+      });
+      return true;
+    }
+    jsonResponse(res, 200, {
+      ok: true,
+      entry: buildRequestLinkDetail(entry),
+    });
+    return true;
+  }
+
+  if (pathname === REQUEST_LINKS_API_PATH) {
+    if (req.method !== "GET") {
+      res.setHeader("allow", "GET");
+      jsonResponse(res, 405, {
+        ok: false,
+        error: {
+          type: "method_not_allowed",
+          code: "request_links_method_not_allowed",
+          message: "请求列表只支持 GET。",
+        },
+      });
+      return true;
+    }
+    jsonResponse(res, 200, {
+      ok: true,
+      ...buildRequestLinksSnapshot(
+        runtime.monitor,
+        requestUrl.searchParams.get("limit"),
+      ),
+    });
+    return true;
+  }
+
   if (pathname === CONFIG_API_PATH && req.method === "POST") {
     const body = await readRequestBody(req, runtime.config.request_body_limit_bytes);
     const payload = parseJsonSafely(body);
@@ -10745,6 +13852,820 @@ async function readRequestBody(req, limitBytes) {
     throw error;
   }
   return Buffer.concat(chunks);
+}
+
+function normalizeRequestLinkLimit(value) {
+  const normalized = `${value ?? ""}`.trim();
+  if (!/^-?\d+$/.test(normalized)) {
+    return REQUEST_LINK_ENTRY_LIMIT;
+  }
+  const parsed = Number(normalized);
+  if (!Number.isInteger(parsed)) {
+    return REQUEST_LINK_ENTRY_LIMIT;
+  }
+  return Math.min(REQUEST_LINK_ENTRY_LIMIT, Math.max(1, parsed));
+}
+
+// 同时识别 snake_case、kebab-case、camelCase 和常见无分隔符敏感参数名。
+function isSensitiveQueryParamName(value) {
+  const normalized = `${value ?? ""}`
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+  const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.some((token) => SENSITIVE_QUERY_PARAM_TOKENS.has(token))) {
+    return true;
+  }
+  const collapsed = tokens.join("");
+  return (
+    collapsed.includes("apikey") ||
+    collapsed.includes("accesstoken") ||
+    collapsed.includes("authtoken") ||
+    collapsed.endsWith("secret") ||
+    collapsed.endsWith("signature") ||
+    collapsed.endsWith("token") ||
+    collapsed.endsWith("sig")
+  );
+}
+
+function sanitizeRequestLinkUrl(value) {
+  try {
+    const requestUrl = new URL(`${value || ""}`);
+    requestUrl.username = "";
+    requestUrl.password = "";
+    requestUrl.hash = "";
+    const queryParamNames = [...new Set(requestUrl.searchParams.keys())];
+    for (const name of queryParamNames) {
+      if (isSensitiveQueryParamName(name)) {
+        requestUrl.searchParams.set(name, "REDACTED");
+      }
+    }
+    return requestUrl.toString();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRequestLinkContentType(value) {
+  const normalized = Array.isArray(value) ? value.join(", ") : `${value ?? ""}`;
+  return normalizeNonEmptyString(normalized)?.slice(0, 160) || null;
+}
+
+function truncateRequestLinkContentText(value) {
+  const buffer = Buffer.from(`${value ?? ""}`, "utf8");
+  if (buffer.length <= REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES) {
+    return { text: buffer.toString("utf8"), truncated: false };
+  }
+  let end = REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES;
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return {
+    text: buffer.subarray(0, end).toString("utf8"),
+    truncated: true,
+  };
+}
+
+function isRequestLinkTextContent(contentType, buffer) {
+  const normalized = `${contentType || ""}`.toLowerCase();
+  if (
+    normalized.startsWith("text/") ||
+    normalized.includes("json") ||
+    normalized.includes("xml") ||
+    normalized.includes("javascript") ||
+    normalized.includes("x-www-form-urlencoded") ||
+    normalized.includes("event-stream")
+  ) {
+    return true;
+  }
+  if (buffer.length === 0) {
+    return true;
+  }
+  const sample = buffer.subarray(0, Math.min(buffer.length, 4096));
+  let suspiciousControlBytes = 0;
+  for (const byte of sample) {
+    if (byte === 0) {
+      return false;
+    }
+    if (byte < 9 || (byte > 13 && byte < 32)) {
+      suspiciousControlBytes += 1;
+    }
+  }
+  return suspiciousControlBytes / sample.length < 0.02;
+}
+
+function buildRequestLinkContentPreview(
+  capturedBuffer,
+  { contentType = null, totalBytes = null, complete = false } = {},
+) {
+  const buffer = Buffer.isBuffer(capturedBuffer)
+    ? capturedBuffer
+    : Buffer.from(capturedBuffer || "");
+  const normalizedTotalBytes = Number.isInteger(totalBytes) && totalBytes >= 0
+    ? totalBytes
+    : buffer.length;
+  const normalizedContentType = normalizeRequestLinkContentType(contentType);
+  let truncated = normalizedTotalBytes > buffer.length;
+  let binary = false;
+  let text = "";
+
+  if (!isRequestLinkTextContent(normalizedContentType, buffer)) {
+    binary = true;
+    text = "[二进制内容未展示]";
+  } else {
+    const parsed = !truncated && `${normalizedContentType || ""}`.toLowerCase().includes("json")
+      ? parseJsonSafely(buffer)
+      : null;
+    if (parsed && typeof parsed === "object") {
+      text = JSON.stringify(parsed, null, 2);
+    } else {
+      text = buffer.toString("utf8");
+    }
+    const limitedText = truncateRequestLinkContentText(text);
+    text = limitedText.text;
+    truncated = truncated || limitedText.truncated;
+  }
+
+  return {
+    content_type: normalizedContentType,
+    text,
+    byte_length: normalizedTotalBytes,
+    captured_bytes: buffer.length,
+    truncated,
+    complete: Boolean(complete),
+    redacted: false,
+    binary,
+  };
+}
+
+function cloneRequestLinkContentPreview(value) {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  return {
+    content_type: normalizeRequestLinkContentType(value.content_type),
+    text: typeof value.text === "string" ? value.text : "",
+    byte_length: Number.isInteger(value.byte_length) ? value.byte_length : null,
+    captured_bytes: Number.isInteger(value.captured_bytes) ? value.captured_bytes : null,
+    truncated: Boolean(value.truncated),
+    complete: Boolean(value.complete),
+    redacted: Boolean(value.redacted),
+    binary: Boolean(value.binary),
+  };
+}
+
+function captureRequestLinkRequestContent(entry, bodyBuffer, contentType) {
+  if (!entry || !Buffer.isBuffer(bodyBuffer)) {
+    return;
+  }
+  const captured = bodyBuffer.subarray(
+    0,
+    Math.min(bodyBuffer.length, REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES),
+  );
+  entry._request_content = buildRequestLinkContentPreview(captured, {
+    contentType,
+    totalBytes: bodyBuffer.length,
+    complete: true,
+  });
+}
+
+function captureRequestLinkResponseChunk(state, value, encoding) {
+  if (!state || value === null || value === undefined || typeof value === "function") {
+    return;
+  }
+  let buffer = null;
+  if (Buffer.isBuffer(value)) {
+    buffer = value;
+  } else if (typeof value === "string") {
+    buffer = Buffer.from(value, typeof encoding === "string" ? encoding : "utf8");
+  } else if (ArrayBuffer.isView(value)) {
+    buffer = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (!buffer) {
+    return;
+  }
+  state.total_bytes += buffer.length;
+  const remaining = REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES - state.captured_bytes;
+  if (remaining <= 0) {
+    return;
+  }
+  const captured = Buffer.from(buffer.subarray(0, remaining));
+  state.chunks.push(captured);
+  state.captured_bytes += captured.length;
+}
+
+function getRequestLinkContentTypeFromWriteHeadArguments(statusMessageOrHeaders, maybeHeaders) {
+  const headers =
+    statusMessageOrHeaders && typeof statusMessageOrHeaders === "object"
+      ? statusMessageOrHeaders
+      : maybeHeaders;
+  if (Array.isArray(headers)) {
+    for (let index = 0; index + 1 < headers.length; index += 2) {
+      if (`${headers[index] || ""}`.trim().toLowerCase() === "content-type") {
+        return normalizeRequestLinkContentType(headers[index + 1]);
+      }
+    }
+    return null;
+  }
+  if (!headers || typeof headers !== "object") {
+    return null;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (`${key || ""}`.trim().toLowerCase() === "content-type") {
+      return normalizeRequestLinkContentType(value);
+    }
+  }
+  return null;
+}
+
+function buildRequestLinkResponseContentSnapshot(entry) {
+  if (entry?._response_content) {
+    return cloneRequestLinkContentPreview(entry._response_content);
+  }
+  const state = entry?._response_capture;
+  if (!state || state.total_bytes === 0) {
+    return null;
+  }
+  return buildRequestLinkContentPreview(
+    Buffer.concat(state.chunks, state.captured_bytes),
+    {
+      contentType: state.content_type,
+      totalBytes: state.total_bytes,
+      complete: false,
+    },
+  );
+}
+
+function finalizeRequestLinkResponseCapture(entry, res, complete) {
+  const state = entry?._response_capture;
+  if (!state || state.finalized) {
+    return;
+  }
+  state.finalized = true;
+  state.content_type =
+    normalizeRequestLinkContentType(res.getHeader("content-type")) || state.content_type;
+  entry._response_content = buildRequestLinkContentPreview(
+    Buffer.concat(state.chunks, state.captured_bytes),
+    {
+      contentType: state.content_type,
+      totalBytes: state.total_bytes,
+      complete,
+    },
+  );
+  state.chunks.length = 0;
+}
+
+// 旁路观察 ServerResponse 的实际写出字节，确保详情展示的是客户端最终收到的内容。
+function attachRequestLinkResponseCapture(entry, res) {
+  if (!entry || !res || entry._response_capture) {
+    return;
+  }
+  const state = {
+    chunks: [],
+    captured_bytes: 0,
+    total_bytes: 0,
+    content_type: null,
+    finalized: false,
+  };
+  entry._response_capture = state;
+  const originalWriteHead = res.writeHead;
+  const originalWrite = res.write;
+  const originalEnd = res.end;
+  res.writeHead = function requestLinkCapturedWriteHead(
+    statusCode,
+    statusMessageOrHeaders,
+    maybeHeaders,
+  ) {
+    const result = originalWriteHead.apply(this, arguments);
+    state.content_type =
+      normalizeRequestLinkContentType(this.getHeader("content-type")) ||
+      getRequestLinkContentTypeFromWriteHeadArguments(statusMessageOrHeaders, maybeHeaders) ||
+      state.content_type;
+    return result;
+  };
+  res.write = function requestLinkCapturedWrite(chunk, encoding, callback) {
+    state.content_type =
+      normalizeRequestLinkContentType(this.getHeader("content-type")) || state.content_type;
+    captureRequestLinkResponseChunk(state, chunk, encoding);
+    return originalWrite.apply(this, arguments);
+  };
+  res.end = function requestLinkCapturedEnd(chunk, encoding, callback) {
+    state.content_type =
+      normalizeRequestLinkContentType(this.getHeader("content-type")) || state.content_type;
+    captureRequestLinkResponseChunk(state, chunk, encoding);
+    return originalEnd.apply(this, arguments);
+  };
+  res.once("finish", () => finalizeRequestLinkResponseCapture(entry, res, true));
+  res.once("close", () => finalizeRequestLinkResponseCapture(entry, res, res.writableFinished));
+}
+
+function createEmptyRequestLinkTokenDetails() {
+  return {
+    input_tokens: null,
+    cached_input_tokens: null,
+    cache_creation_input_tokens: null,
+    reasoning_tokens: null,
+    output_tokens: null,
+    total_tokens: null,
+  };
+}
+
+function normalizeRequestLinkTokenValue(value) {
+  return Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function normalizeRequestLinkMetric(value) {
+  return Number.isFinite(value) ? value : null;
+}
+
+function sanitizeRequestLinkFailureIdentifier(value) {
+  const normalized = normalizeNonEmptyString(value);
+  return normalized && /^[a-z0-9._:-]+$/i.test(normalized)
+    ? normalized.slice(0, 120)
+    : null;
+}
+
+function sanitizeRequestLinkFailureSummary(value) {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const summary = {
+    type: sanitizeRequestLinkFailureIdentifier(value.type),
+    code: sanitizeRequestLinkFailureIdentifier(value.code),
+  };
+  return summary.type || summary.code ? summary : null;
+}
+
+function isRequestLinkIntermediateAction(value) {
+  const action = normalizeNonEmptyString(value);
+  return (
+    action === "pending" ||
+    action === "continuation_recovery" ||
+    action === "internal_retry" ||
+    Boolean(action?.endsWith("_internal_retry"))
+  );
+}
+
+function isRequestLinkFailureAction(value) {
+  const action = normalizeNonEmptyString(value);
+  if (!action) {
+    return false;
+  }
+  return (
+    action === "request_rejected" ||
+    action === "blocked" ||
+    action === "gateway_error" ||
+    action === "upstream_fetch_failed" ||
+    action === "client_disconnected" ||
+    action === "disconnect" ||
+    action === "upstream_stream_terminated" ||
+    action === "response_inspection_limit_exceeded" ||
+    action === "response_inspection_limit_disconnected_after_forward" ||
+    action === "timeout_disconnected_after_forward" ||
+    action === "capacity_passed_through" ||
+    action === "error_message_passed_through" ||
+    action.endsWith("_returned_502")
+  );
+}
+
+function refreshRequestLinkInterceptStatus(entry) {
+  if (entry.status === "preparing" || entry.status === "running") {
+    entry.intercept_status = entry.intercepted ? "intercepted" : "pending";
+    return;
+  }
+  const clientSucceeded =
+    Number.isInteger(entry.client_http_status) &&
+    entry.client_http_status >= 200 &&
+    entry.client_http_status < 400;
+  if (
+    entry.status === "completed" &&
+    clientSucceeded &&
+    entry.intercepted &&
+    entry.final_intercepted === false
+  ) {
+    entry.intercept_status = "recovered";
+    return;
+  }
+  entry.intercept_status = entry.intercepted ? "intercepted" : "not_intercepted";
+}
+
+function buildRequestLinkAttemptFromSample(sample) {
+  const outputTokens = normalizeRequestLinkTokenValue(sample?.output_tokens);
+  return {
+    attempt_id: normalizeNonEmptyString(sample?.attempt_id),
+    attempt_number: Number.isInteger(sample?.internal_retry_attempt_index)
+      ? sample.internal_retry_attempt_index + 1
+      : null,
+    status: "completed",
+    started_at: normalizeNonEmptyString(sample?.request_started_at),
+    upstream_fetch_started_at: normalizeNonEmptyString(sample?.upstream_fetch_started_at),
+    upstream_headers_at: normalizeNonEmptyString(sample?.upstream_headers_at),
+    first_progress_at: normalizeNonEmptyString(sample?.first_progress_at),
+    finished_at: normalizeNonEmptyString(sample?.request_finished_at),
+    duration_ms: normalizeRequestLinkMetric(sample?.duration_total_ms),
+    upstream_wait_ms: normalizeRequestLinkMetric(sample?.upstream_wait_ms),
+    time_to_first_progress_ms: normalizeRequestLinkMetric(sample?.time_to_first_progress_ms),
+    stream_duration_ms: normalizeRequestLinkMetric(sample?.stream_duration_ms),
+    input_tokens: normalizeRequestLinkTokenValue(sample?.input_tokens),
+    cached_input_tokens: normalizeRequestLinkTokenValue(sample?.cached_input_tokens),
+    cache_creation_input_tokens: normalizeRequestLinkTokenValue(
+      sample?.cache_creation_input_tokens,
+    ),
+    reasoning_tokens: normalizeRequestLinkTokenValue(sample?.reasoning_tokens),
+    output_tokens: outputTokens,
+    total_tokens: normalizeRequestLinkTokenValue(sample?.total_tokens),
+    output_tps: outputTokens === null ? null : normalizeRequestLinkMetric(sample?.output_tps),
+    visible_output_tps:
+      outputTokens === null ? null : normalizeRequestLinkMetric(sample?.visible_output_tps),
+    total_observed_tps:
+      normalizeRequestLinkTokenValue(sample?.total_tokens) === null
+        ? null
+        : normalizeRequestLinkMetric(sample?.total_observed_tps),
+    reasoning_adjusted_tps:
+      outputTokens === null
+        ? null
+        : normalizeRequestLinkMetric(sample?.reasoning_adjusted_tps),
+    matched_current_rule: Boolean(sample?.matched_current_rule),
+    blocked_by_gateway: Boolean(sample?.blocked_by_gateway),
+    intercept_exempt_reason: normalizeNonEmptyString(sample?.intercept_exempt_reason),
+    policy_trigger: normalizeNonEmptyString(sample?.policy_trigger),
+    policy_action: normalizeNonEmptyString(sample?.policy_action),
+    retry_trigger: normalizeNonEmptyString(sample?.retry_trigger),
+    retry_delay_ms: normalizeRequestLinkMetric(sample?.retry_delay_ms),
+    timeout_phase: normalizeNonEmptyString(sample?.timeout_phase),
+    timeout_limit_ms: normalizeRequestLinkMetric(sample?.timeout_limit_ms),
+    upstream_http_status: Number.isInteger(sample?.upstream_http_status)
+      ? sample.upstream_http_status
+      : null,
+    client_http_status: Number.isInteger(sample?.client_http_status)
+      ? sample.client_http_status
+      : null,
+    final_action: normalizeNonEmptyString(sample?.final_action),
+    failure_summary: sanitizeRequestLinkFailureSummary(sample?.failure_summary),
+    request_model: normalizeNonEmptyString(sample?.request_model),
+    upstream_model:
+      normalizeNonEmptyString(sample?.final_response_model) ||
+      normalizeNonEmptyString(sample?.stream_model) ||
+      normalizeNonEmptyString(sample?.upstream_model),
+    system_fingerprint: normalizeNonEmptyString(sample?.system_fingerprint),
+    service_tier: normalizeNonEmptyString(sample?.service_tier),
+  };
+}
+
+function appendRequestLinkAttempt(entry, attempt) {
+  entry.attempts.push(attempt);
+  if (entry.attempts.length <= REQUEST_LINK_ATTEMPT_LIMIT) {
+    return;
+  }
+  const removedCount = entry.attempts.length - REQUEST_LINK_ATTEMPT_LIMIT;
+  entry.attempts.splice(0, removedCount);
+  entry.attempts_truncated_count += removedCount;
+}
+
+function isRequestLinkActiveEntry(entry) {
+  return entry?.status === "preparing" || entry?.status === "running";
+}
+
+function recordRequestLink(
+  monitor,
+  { method, url, gatewayRequestId = null, pathname = null, startedAtMs = Date.now() },
+) {
+  const sanitizedUrl = sanitizeRequestLinkUrl(url);
+  if (!sanitizedUrl) {
+    return null;
+  }
+  const normalizedStartedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
+  const startedAt = new Date(normalizedStartedAtMs).toISOString();
+  const entry = {
+    seq: monitor.next_request_link_seq,
+    gateway_request_id: normalizeNonEmptyString(gatewayRequestId),
+    at: startedAt,
+    started_at: startedAt,
+    updated_at: startedAt,
+    completed_at: null,
+    duration_ms: null,
+    method: `${method || "GET"}`.trim().toUpperCase() || "GET",
+    url: sanitizedUrl,
+    path: normalizeNonEmptyString(pathname),
+    status: "preparing",
+    request_kind: null,
+    model: null,
+    local_config_model: null,
+    upstream_model: null,
+    reasoning_effort: null,
+    is_streaming: null,
+    inspection_enabled: null,
+    intercept_exempt_reason: null,
+    body_bytes: null,
+    attempt_count: 0,
+    retry_count: 0,
+    current_attempt_id: null,
+    attempts_truncated_count: 0,
+    intercepted: false,
+    final_intercepted: null,
+    matched_current_rule: false,
+    final_matched_current_rule: null,
+    intercept_status: "pending",
+    token_details: createEmptyRequestLinkTokenDetails(),
+    output_tps: null,
+    visible_output_tps: null,
+    reasoning_adjusted_tps: null,
+    upstream_http_status: null,
+    client_http_status: null,
+    final_action: "pending",
+    failure_summary: null,
+    attempts: [],
+    _request_content: null,
+    _response_capture: null,
+    _response_content: null,
+    _started_at_ms: normalizedStartedAtMs,
+    _accounted_attempt_ids: new Set(),
+  };
+  monitor.next_request_link_seq += 1;
+  monitor.request_link_entries.push(entry);
+  if (entry.gateway_request_id) {
+    monitor.request_link_entries_by_gateway_request_id.set(entry.gateway_request_id, entry);
+  }
+  while (monitor.request_link_entries.length > REQUEST_LINK_ENTRY_LIMIT) {
+    const completedEntryIndex = monitor.request_link_entries.findIndex(
+      (candidate) => !isRequestLinkActiveEntry(candidate),
+    );
+    const [removedEntry] = monitor.request_link_entries.splice(
+      completedEntryIndex >= 0 ? completedEntryIndex : 0,
+      1,
+    );
+    if (removedEntry) {
+      if (
+        removedEntry.gateway_request_id &&
+        monitor.request_link_entries_by_gateway_request_id.get(removedEntry.gateway_request_id) ===
+          removedEntry
+      ) {
+        monitor.request_link_entries_by_gateway_request_id.delete(removedEntry.gateway_request_id);
+      }
+    }
+  }
+  return entry;
+}
+
+function updateRequestLinkRequestMetadata(entry, requestTracking, options = {}) {
+  if (!entry) {
+    return;
+  }
+  const requestJson = requestTracking?.requestJson;
+  entry.request_kind = requestTracking?.request_kind || entry.request_kind;
+  entry.model = normalizeNonEmptyString(requestJson?.model) || entry.model;
+  entry.local_config_model =
+    normalizeNonEmptyString(requestTracking?.localConfigModel) || entry.local_config_model;
+  entry.reasoning_effort =
+    normalizeReasoningEffort(requestJson?.reasoning?.effort) || entry.reasoning_effort;
+  if (requestJson && typeof requestJson === "object") {
+    entry.is_streaming = Boolean(requestJson.stream);
+  }
+  if (typeof options.inspectionEnabled === "boolean") {
+    entry.inspection_enabled = options.inspectionEnabled;
+  }
+  if (Number.isInteger(options.bodyBytes) && options.bodyBytes >= 0) {
+    entry.body_bytes = options.bodyBytes;
+  }
+  entry.intercept_exempt_reason =
+    normalizeNonEmptyString(requestTracking?.intercept_exempt_reason) ||
+    entry.intercept_exempt_reason;
+  entry.updated_at = new Date().toISOString();
+}
+
+function markRequestLinkAttemptStarted(monitor, requestTracking, sample, startedAtMs) {
+  const entry = requestTracking?.request_link_entry;
+  if (
+    !entry?.gateway_request_id ||
+    monitor.request_link_entries_by_gateway_request_id.get(entry.gateway_request_id) !== entry
+  ) {
+    return;
+  }
+  const attemptId = normalizeNonEmptyString(sample?.attempt_id);
+  if (!attemptId) {
+    return;
+  }
+  const startedAt = new Date(Number.isFinite(startedAtMs) ? startedAtMs : Date.now()).toISOString();
+  const existingAttempt = entry.attempts.find((attempt) => attempt.attempt_id === attemptId);
+  if (!existingAttempt) {
+    appendRequestLinkAttempt(entry, {
+      ...buildRequestLinkAttemptFromSample(sample),
+      status: "running",
+      upstream_fetch_started_at: startedAt,
+      finished_at: null,
+      duration_ms: null,
+      final_action: "pending",
+      failure_summary: null,
+    });
+    entry.attempt_count += 1;
+    entry.retry_count = Math.max(0, entry.attempt_count - 1);
+  }
+  entry.status = "running";
+  entry.current_attempt_id = attemptId;
+  entry.updated_at = startedAt;
+  entry.output_tps = null;
+  entry.visible_output_tps = null;
+  entry.reasoning_adjusted_tps = null;
+  refreshRequestLinkInterceptStatus(entry);
+}
+
+function addRequestLinkTokenTotal(entry, field, value) {
+  const normalizedValue = normalizeRequestLinkTokenValue(value);
+  if (normalizedValue === null) {
+    return;
+  }
+  entry.token_details[field] =
+    normalizeRequestLinkTokenValue(entry.token_details[field]) === null
+      ? normalizedValue
+      : entry.token_details[field] + normalizedValue;
+}
+
+// 所有 attempt 都在 analytics 样本收口点合并，避免重试、超限与异常路径各自维护状态。
+function syncRequestLinkFromReasoningSample(monitor, sample) {
+  const gatewayRequestId = normalizeNonEmptyString(sample?.gateway_request_id);
+  const entry = gatewayRequestId
+    ? monitor.request_link_entries_by_gateway_request_id.get(gatewayRequestId)
+    : null;
+  if (!entry) {
+    return;
+  }
+
+  entry.request_kind = sample.request_kind || entry.request_kind;
+  entry.model = normalizeNonEmptyString(sample.request_model) || entry.model;
+  entry.local_config_model =
+    normalizeNonEmptyString(sample.local_config_model) || entry.local_config_model;
+  entry.reasoning_effort =
+    normalizeReasoningEffort(sample.request_reasoning_effort) || entry.reasoning_effort;
+  entry.is_streaming =
+    typeof sample.is_streaming === "boolean" ? sample.is_streaming : entry.is_streaming;
+  entry.intercept_exempt_reason =
+    normalizeNonEmptyString(sample.intercept_exempt_reason) || entry.intercept_exempt_reason;
+  if (Number.isInteger(sample?.request_summary?.body_bytes)) {
+    entry.body_bytes = Math.max(0, sample.request_summary.body_bytes);
+  }
+
+  const attemptId = normalizeNonEmptyString(sample.attempt_id);
+  const hasUpstreamAttempt = Number.isFinite(sample.upstream_fetch_started_at_ms);
+  let attempt = attemptId
+    ? entry.attempts.find((candidate) => candidate.attempt_id === attemptId)
+    : null;
+  if (hasUpstreamAttempt) {
+    const completedAttempt = buildRequestLinkAttemptFromSample(sample);
+    if (attempt) {
+      Object.assign(attempt, completedAttempt);
+    } else {
+      appendRequestLinkAttempt(entry, completedAttempt);
+      entry.attempt_count = Math.max(
+        entry.attempt_count,
+        Number.isInteger(completedAttempt.attempt_number)
+          ? completedAttempt.attempt_number
+          : entry.attempt_count + 1,
+      );
+      entry.retry_count = Math.max(0, entry.attempt_count - 1);
+      attempt = completedAttempt;
+    }
+
+    if (attemptId && !entry._accounted_attempt_ids.has(attemptId)) {
+      entry._accounted_attempt_ids.add(attemptId);
+      addRequestLinkTokenTotal(entry, "input_tokens", sample.input_tokens);
+      addRequestLinkTokenTotal(entry, "cached_input_tokens", sample.cached_input_tokens);
+      addRequestLinkTokenTotal(
+        entry,
+        "cache_creation_input_tokens",
+        sample.cache_creation_input_tokens,
+      );
+      addRequestLinkTokenTotal(entry, "reasoning_tokens", sample.reasoning_tokens);
+      addRequestLinkTokenTotal(entry, "output_tokens", sample.output_tokens);
+      addRequestLinkTokenTotal(entry, "total_tokens", sample.total_tokens);
+    }
+  }
+
+  entry.intercepted = entry.intercepted || Boolean(sample.blocked_by_gateway);
+  entry.matched_current_rule =
+    entry.matched_current_rule || Boolean(sample.matched_current_rule);
+  entry.upstream_http_status = Number.isInteger(sample.upstream_http_status)
+    ? sample.upstream_http_status
+    : null;
+  entry.client_http_status = Number.isInteger(sample.client_http_status)
+    ? sample.client_http_status
+    : null;
+  entry.final_action = normalizeNonEmptyString(sample.final_action) || entry.final_action;
+  entry.upstream_model =
+    normalizeNonEmptyString(sample.final_response_model) ||
+    normalizeNonEmptyString(sample.stream_model) ||
+    normalizeNonEmptyString(sample.upstream_model) ||
+    entry.upstream_model;
+
+  const outputTokens = normalizeRequestLinkTokenValue(sample.output_tokens);
+  entry.output_tps =
+    outputTokens === null ? null : normalizeRequestLinkMetric(sample.output_tps);
+  entry.visible_output_tps =
+    outputTokens === null ? null : normalizeRequestLinkMetric(sample.visible_output_tps);
+  entry.reasoning_adjusted_tps =
+    outputTokens === null ? null : normalizeRequestLinkMetric(sample.reasoning_adjusted_tps);
+
+  const finishedAtMs = Number.isFinite(sample.request_finished_at_ms)
+    ? sample.request_finished_at_ms
+    : Date.now();
+  entry.updated_at = new Date(finishedAtMs).toISOString();
+  if (isRequestLinkIntermediateAction(sample.final_action)) {
+    entry.status = "running";
+    entry.final_intercepted = null;
+    entry.final_matched_current_rule = null;
+    entry.failure_summary = sanitizeRequestLinkFailureSummary(sample.failure_summary);
+    refreshRequestLinkInterceptStatus(entry);
+    return;
+  }
+
+  entry.final_intercepted = Boolean(sample.blocked_by_gateway);
+  entry.final_matched_current_rule = Boolean(sample.matched_current_rule);
+  const clientSucceeded =
+    Number.isInteger(entry.client_http_status) &&
+    entry.client_http_status >= 200 &&
+    entry.client_http_status < 400;
+  entry.status =
+    isRequestLinkFailureAction(sample.final_action) || !clientSucceeded
+      ? "failed"
+      : "completed";
+  entry.completed_at = new Date(finishedAtMs).toISOString();
+  entry.duration_ms = Math.max(0, finishedAtMs - entry._started_at_ms);
+  entry.current_attempt_id = null;
+  entry.failure_summary = sanitizeRequestLinkFailureSummary(sample.failure_summary);
+  refreshRequestLinkInterceptStatus(entry);
+}
+
+function buildRequestLinkSummary(entry) {
+  return {
+    seq: entry.seq,
+    gateway_request_id: entry.gateway_request_id,
+    at: entry.at,
+    started_at: entry.started_at,
+    updated_at: entry.updated_at,
+    completed_at: entry.completed_at,
+    duration_ms: entry.duration_ms,
+    method: entry.method,
+    url: entry.url,
+    path: entry.path,
+    status: entry.status,
+    request_kind: entry.request_kind,
+    model: entry.model,
+    local_config_model: entry.local_config_model,
+    upstream_model: entry.upstream_model,
+    reasoning_effort: entry.reasoning_effort,
+    is_streaming: entry.is_streaming,
+    inspection_enabled: entry.inspection_enabled,
+    intercept_exempt_reason: entry.intercept_exempt_reason,
+    body_bytes: entry.body_bytes,
+    attempt_count: entry.attempt_count,
+    retry_count: entry.retry_count,
+    current_attempt_id: entry.current_attempt_id,
+    attempts_truncated_count: entry.attempts_truncated_count,
+    intercepted: entry.intercepted,
+    final_intercepted: entry.final_intercepted,
+    matched_current_rule: entry.matched_current_rule,
+    final_matched_current_rule: entry.final_matched_current_rule,
+    intercept_status: entry.intercept_status,
+    token_details: { ...entry.token_details },
+    output_tps: entry.output_tps,
+    visible_output_tps: entry.visible_output_tps,
+    reasoning_adjusted_tps: entry.reasoning_adjusted_tps,
+    upstream_http_status: entry.upstream_http_status,
+    client_http_status: entry.client_http_status,
+    final_action: entry.final_action,
+  };
+}
+
+function buildRequestLinkDetail(entry) {
+  return {
+    ...buildRequestLinkSummary(entry),
+    request_content: cloneRequestLinkContentPreview(entry._request_content),
+    response_content: buildRequestLinkResponseContentSnapshot(entry),
+    failure_summary: entry.failure_summary ? { ...entry.failure_summary } : null,
+    attempts: entry.attempts.map((attempt) => ({
+      ...attempt,
+      failure_summary: attempt.failure_summary ? { ...attempt.failure_summary } : null,
+    })),
+  };
+}
+
+function buildRequestLinksSnapshot(monitor, requestedLimit = null) {
+  const limit = normalizeRequestLinkLimit(requestedLimit);
+  const activeEntries = monitor.request_link_entries.filter(isRequestLinkActiveEntry);
+  const selectedActiveEntries = activeEntries.slice(-limit);
+  const remainingLimit = limit - selectedActiveEntries.length;
+  const selectedCompletedEntries = remainingLimit > 0
+    ? monitor.request_link_entries
+        .filter((entry) => !isRequestLinkActiveEntry(entry))
+        .slice(-remainingLimit)
+    : [];
+  const selectedEntries = [...selectedActiveEntries, ...selectedCompletedEntries]
+    .sort((left, right) => left.seq - right.seq);
+  return {
+    total_entries: monitor.request_link_entries.length,
+    latest_seq: monitor.next_request_link_seq - 1,
+    limit,
+    max_limit: REQUEST_LINK_ENTRY_LIMIT,
+    entries: selectedEntries.map(buildRequestLinkSummary),
+  };
 }
 
 function parseJsonSafely(buffer) {
@@ -11171,26 +15092,7 @@ function getRequestPathname(req) {
 
 function logUpstreamFetchFailure(logger, req, error) {
   const pathname = getRequestPathname(req);
-  logger?.(`[upstream-error] fetch failed after retry path=${pathname} message=${error?.message || error}`);
-}
-
-async function fetchUpstreamWithRetry(upstreamUrl, init, logger) {
-  const maxAttempts = 2;
-  let lastError = null;
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      return await fetch(upstreamUrl, init);
-    } catch (error) {
-      lastError = error;
-      if (!isRetryableUpstreamFetchError(error) || attempt === maxAttempts) {
-        break;
-      }
-      logger?.(`[retry] upstream fetch failed attempt=${attempt} url=${upstreamUrl}`);
-    }
-  }
-
-  throw lastError;
+  logger?.(`[upstream-error] fetch failed path=${pathname} message=${error?.message || error}`);
 }
 
 function inspectSseChunk(state, chunk) {
@@ -11286,42 +15188,45 @@ async function handleNonStreaming({
 
   if (upstreamPolicy) {
     recordUpstreamPolicyTrigger(monitor, upstreamPolicy.trigger);
+    const retryState = getUpstreamPolicyRetryState(upstreamPolicy, requestTracking);
     const retryDelay = resolveUpstreamPolicyRetryDelay(
       upstreamPolicy,
       upstreamResponse,
-      requestTracking?.guardRetryAttemptsUsed ?? 0,
+      retryState.used,
     );
     const retryRequested = actionRequestsRetry(upstreamPolicy.action);
     const totalDeadlineRemainingMs = Number.isFinite(requestTracking?.total_deadline_at_ms)
       ? requestTracking.total_deadline_at_ms - Date.now()
       : Number.POSITIVE_INFINITY;
-    const canGuardRetry =
+    const canPolicyRetry =
       retryRequested &&
       retryDelay.delayAllowed &&
       retryDelay.retryDelayMs <= totalDeadlineRemainingMs &&
-      requestTracking?.guardRetryRemaining > 0;
+      retryState.remaining > 0;
     reasoningSample.policy_trigger = upstreamPolicy.trigger;
     reasoningSample.policy_action = upstreamPolicy.action;
-    reasoningSample.retry_trigger = canGuardRetry ? upstreamPolicy.trigger : null;
-    reasoningSample.retry_delay_ms = canGuardRetry ? retryDelay.retryDelayMs : null;
+    reasoningSample.retry_budget_used = retryState.used;
+    reasoningSample.retry_trigger = canPolicyRetry ? upstreamPolicy.trigger : null;
+    reasoningSample.retry_delay_ms = canPolicyRetry ? retryDelay.retryDelayMs : null;
     reasoningSample.retry_after_raw = retryDelay.retryAfterRaw;
     reasoningSample.retry_after_ms = retryDelay.retryAfterMs;
-    reasoningSample.retry_budget_remaining = requestTracking?.guardRetryRemaining ?? 0;
-    if (config.log_match && !canGuardRetry) {
+    reasoningSample.retry_budget_remaining = retryState.remaining;
+    if (config.log_match && !canPolicyRetry) {
       const action = actionExhaustsTo502(upstreamPolicy.action)
         ? "return_status_502"
         : "pass_through";
-      const logPrefix = upstreamPolicy.trigger === "capacity" ? "upstream-capacity" : "upstream-429";
+      const logPrefix = getUpstreamPolicyLogPrefix(upstreamPolicy.trigger);
       logger(
         `[${logPrefix}] non-stream path=${pathname} status=${upstreamResponse.status} action=${action}`,
       );
     }
-    if (canGuardRetry) {
+    if (canPolicyRetry) {
       return {
         policyRetry: true,
         upstreamPolicy,
         errorPayload: parsed,
         retryDelayMs: retryDelay.retryDelayMs,
+        retryRemaining: retryState.remaining,
       };
     }
     if (actionExhaustsTo502(upstreamPolicy.action)) {
@@ -11492,8 +15397,22 @@ async function handleStreaming({
     !reasoningRulesDisabled && config.intercept_streaming !== false;
   const strict502Mode =
     !reasoningRulesDisabled && streamAction !== STREAM_ACTION_DISCONNECT;
+  const capacityAction = normalizeUpstreamErrorAction(
+    config?.capacity_error_action,
+    DEFAULT_CONFIG.capacity_error_action,
+  );
+  const capacityResponseControlRequired =
+    actionRequestsRetry(capacityAction) || actionExhaustsTo502(capacityAction);
+  const errorMessageRetry = normalizeRetryPolicyConfig(
+    config?.error_message_retry,
+    DEFAULT_CONFIG.error_message_retry,
+    "error_message_retry",
+  );
+  const errorMessageResponseControlRequired =
+    errorMessageRetry.enabled && errorMessageRetry.max_retries > 0;
   const deferClientForwarding =
-    reasoningRulesDisabled && Boolean(config.latency_guard?.enabled);
+    (reasoningRulesDisabled && Boolean(config.latency_guard?.enabled)) ||
+    (!strict502Mode && (capacityResponseControlRequired || errorMessageResponseControlRequired));
   const parseAsSse = isSseContentType(upstreamResponse.headers.get("content-type"));
   const reader = upstreamResponse.body.getReader();
   const sseState = {
@@ -11514,6 +15433,8 @@ async function handleStreaming({
   let sampleRecorded = false;
   let observedMatchedRule = false;
   let observedOnlyMatchedRule = false;
+  let observedCapacityPayload = null;
+  let observedErrorMessagePayload = null;
   const bufferedChunks = [];
   let bufferedBytes = 0;
 
@@ -11630,6 +15551,125 @@ async function handleStreaming({
       writeClientChunk(chunk);
     }
     bufferedBytes = 0;
+  };
+
+  const handleStreamingErrorPolicy = (errorPayload) => {
+    const upstreamPolicy = classifyUpstreamErrorPolicy(
+      config,
+      upstreamResponse,
+      errorPayload,
+      null,
+    );
+    if (!["capacity", "error_message"].includes(upstreamPolicy?.trigger)) {
+      return null;
+    }
+    if (!inspectedRecorded) {
+      recordInspectedResponseForSample(
+        monitor,
+        reasoningSample,
+        observedReasoning,
+        false,
+        "stream",
+      );
+      inspectedRecorded = true;
+    }
+    setRequestTrackingOutcome(requestTracking, "inspected");
+    recordUpstreamPolicyTrigger(monitor, upstreamPolicy.trigger);
+    const retryState = getUpstreamPolicyRetryState(upstreamPolicy, requestTracking);
+    const retryDelay = resolveUpstreamPolicyRetryDelay(
+      upstreamPolicy,
+      upstreamResponse,
+      retryState.used,
+    );
+    const responseControlAvailable = !res.headersSent && !wroteAnyChunk;
+    const totalDeadlineRemainingMs = Number.isFinite(requestTracking?.total_deadline_at_ms)
+      ? requestTracking.total_deadline_at_ms - Date.now()
+      : Number.POSITIVE_INFINITY;
+    const canPolicyRetry =
+      actionRequestsRetry(upstreamPolicy.action) &&
+      responseControlAvailable &&
+      retryDelay.delayAllowed &&
+      retryDelay.retryDelayMs <= totalDeadlineRemainingMs &&
+      retryState.remaining > 0;
+    reasoningSample.policy_trigger = upstreamPolicy.trigger;
+    reasoningSample.policy_action = upstreamPolicy.action;
+    reasoningSample.retry_budget_used = retryState.used;
+    reasoningSample.retry_trigger = canPolicyRetry ? upstreamPolicy.trigger : null;
+    reasoningSample.retry_delay_ms = canPolicyRetry ? retryDelay.retryDelayMs : null;
+    reasoningSample.retry_after_raw = retryDelay.retryAfterRaw;
+    reasoningSample.retry_after_ms = retryDelay.retryAfterMs;
+    reasoningSample.retry_budget_remaining = retryState.remaining;
+
+    if (config.log_match && !canPolicyRetry) {
+      const action = actionExhaustsTo502(upstreamPolicy.action) && responseControlAvailable
+        ? "return_status_502"
+        : "pass_through";
+      logger(
+        `[${getUpstreamPolicyLogPrefix(upstreamPolicy.trigger)}] stream path=${pathname} status=${upstreamResponse.status} action=${action}`,
+      );
+    }
+    if (canPolicyRetry) {
+      return {
+        policyRetry: true,
+        upstreamPolicy,
+        errorPayload,
+        retryDelayMs: retryDelay.retryDelayMs,
+        retryRemaining: retryState.remaining,
+        streamKind: "stream",
+      };
+    }
+    if (actionExhaustsTo502(upstreamPolicy.action) && responseControlAvailable) {
+      finalizeModelInsights(monitor, pathname, modelContext, errorPayload);
+      recordUpstreamPolicyOutcome(monitor, upstreamPolicy.trigger, "return_502");
+      recordBlockedResponse(monitor, "stream");
+      res.writeHead(502, {
+        "content-type": "application/json; charset=utf-8",
+        "x-codex-retry-gateway-reason": upstreamPolicy.reasonHeader,
+      });
+      markReasoningSampleClientHeadersSent(reasoningSample);
+      markReasoningSampleClientWrite(reasoningSample);
+      res.end(buildUpstreamPolicyErrorBody(upstreamPolicy, requestTracking));
+      finishReasoningSample({
+        finalAction: `${upstreamPolicy.trigger}_returned_502`,
+        clientHttpStatus: 502,
+        matchedCurrentRule: false,
+        blockedByGateway: true,
+        failureSummary: buildFailureSummary(null, errorPayload),
+      });
+      return { handled: true };
+    }
+
+    recordUpstreamPolicyOutcome(monitor, upstreamPolicy.trigger, "pass_through");
+    finalizeModelInsights(monitor, pathname, modelContext, errorPayload);
+    if (strict502Mode && responseControlAvailable) {
+      const rawFinalBody = buildContinuationRecoveryFoldedBody(
+        requestTracking,
+        Buffer.concat(bufferedChunks),
+      );
+      const finalBody = requestTracking?.strip_encrypted_reasoning_response
+        ? stripEncryptedContentFromSseBody(rawFinalBody)
+        : rawFinalBody;
+      ensureClientHeaders();
+      if (finalBody.length > 0) {
+        markReasoningSampleClientWrite(reasoningSample);
+      }
+      res.end(finalBody);
+    } else {
+      if (bufferedChunks.length > 0) {
+        flushBufferedChunksToClient();
+      } else {
+        ensureClientHeaders();
+      }
+      res.end();
+    }
+    finishReasoningSample({
+      finalAction: `${upstreamPolicy.trigger}_passed_through`,
+      clientHttpStatus: upstreamResponse.status,
+      matchedCurrentRule: false,
+      blockedByGateway: false,
+      failureSummary: buildFailureSummary(null, errorPayload),
+    });
+    return { handled: true };
   };
 
   if (!strict502Mode && !deferClientForwarding) {
@@ -11751,9 +15791,21 @@ async function handleStreaming({
         if (Number.isInteger(finalPayloadReasoning)) {
           observedReasoning = finalPayloadReasoning;
         }
+        if (!observedCapacityPayload && isUpstreamCapacitySsePayload(payload)) {
+          observedCapacityPayload = payload;
+        } else if (
+          !observedErrorMessagePayload &&
+          isStructuredErrorMessageSsePayload(payload)
+        ) {
+          observedErrorMessagePayload = payload;
+        }
       }
       if (!eofHasMeaningfulProgress && !latencyGuard?.endFirstProgressWindow()) {
         throw new Error("upstream first progress deadline expired before stream completion");
+      }
+      const observedErrorPayload = observedCapacityPayload || observedErrorMessagePayload;
+      if (observedErrorPayload) {
+        return handleStreamingErrorPolicy(observedErrorPayload);
       }
       const finalRuleMatch = buildInterceptRuleMatch(
         config,
@@ -11970,6 +16022,14 @@ async function handleStreaming({
         chunkHasMeaningfulProgress = true;
         markReasoningSampleFirstProgress(reasoningSample, nowMs);
       }
+      if (!observedCapacityPayload && isUpstreamCapacitySsePayload(payload)) {
+        observedCapacityPayload = payload;
+      } else if (
+        !observedErrorMessagePayload &&
+        isStructuredErrorMessageSsePayload(payload)
+      ) {
+        observedErrorMessagePayload = payload;
+      }
     }
     if (Number.isInteger(reasoning)) {
       observedReasoning = reasoning;
@@ -12118,6 +16178,7 @@ async function proxyRequest(runtime, req, res) {
     continuation_recovery_attempted: false,
     continuation_recovery_success_recorded: false,
     continuation_recovery_base_request_json: null,
+    upstream_policy_retry_attempts: Object.create(null),
   };
   const clientDisconnectController = new AbortController();
   const abortForClientDisconnect = () => {
@@ -12156,6 +16217,15 @@ async function proxyRequest(runtime, req, res) {
   requestTracking.request_kind = detectRequestKind(req.headers, null);
   requestTracking.intercept_exempt_reason = null;
   req.__codexRetryGatewayRequestTracking = requestTracking;
+  const upstreamUrl = buildUpstreamUrl(config.upstream_base_url, incomingUrl);
+  requestTracking.request_link_entry = recordRequestLink(runtime.monitor, {
+    method: req.method,
+    url: upstreamUrl,
+    gatewayRequestId: requestTracking.gateway_request_id,
+    pathname,
+    startedAtMs: requestTracking.request_started_at_ms,
+  });
+  attachRequestLinkResponseCapture(requestTracking.request_link_entry, res);
 
   let requestBody;
   try {
@@ -12172,6 +16242,9 @@ async function proxyRequest(runtime, req, res) {
     const bodyBytesRead = Number.isInteger(error?.requestBodyBytesRead)
       ? Math.max(0, error.requestBodyBytesRead)
       : null;
+    updateRequestLinkRequestMetadata(requestTracking.request_link_entry, requestTracking, {
+      bodyBytes: bodyBytesRead,
+    });
     const rejectedSample = buildReasoningBehaviorAttemptSample(runtime, requestTracking, 0, false);
     rejectedSample.request_summary = {
       body_bytes: bodyBytesRead,
@@ -12209,14 +16282,22 @@ async function proxyRequest(runtime, req, res) {
   requestTracking.intercept_exempt_reason = null;
   requestTracking.request_summary = buildRequestSummary(requestBody, req.headers);
   requestTracking.request_payload_excerpt = buildRequestPayloadExcerpt(requestBody);
+  captureRequestLinkRequestContent(
+    requestTracking.request_link_entry,
+    requestBody,
+    req.headers["content-type"],
+  );
   runtime.lastClientUserAgent =
     typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"].trim() : "";
   buildActiveProbeRequestProfile(runtime, requestJson);
   const localConfigModel = await getLocalConfigModel(runtime);
   requestTracking.localConfigModel = localConfigModel;
   const requestIsStream = Boolean(requestJson?.stream);
-  const upstreamUrl = buildUpstreamUrl(config.upstream_base_url, incomingUrl);
   const shouldInspect = matchPath(config, pathname);
+  updateRequestLinkRequestMetadata(requestTracking.request_link_entry, requestTracking, {
+    bodyBytes: requestBody.length,
+    inspectionEnabled: shouldInspect,
+  });
   const preparedContinuationRequest = maybePrepareContinuationRecoveryRequestBody(
     config,
     pathname,
@@ -12236,16 +16317,14 @@ async function proxyRequest(runtime, req, res) {
     shouldStripEncryptedContentFromContinuationResponse(config, pathname, shouldInspect, requestJson);
   requestTracking.total_deadline_at_ms = null;
   let guardRetryAttemptsUsed = 0;
+  let totalRetryAttemptsUsed = 0;
   let pendingRetryDispatch = null;
 
   const completePendingRetryDispatch = (pendingRetry) => {
-    if (pendingRetry.kind === "policy") {
+    if (pendingRetry.kind === "transport_policy") {
       if (config.log_match) {
-        const logPrefix = pendingRetry.upstreamPolicy.trigger === "capacity"
-          ? "upstream-capacity"
-          : "upstream-429";
         logger(
-          `[${logPrefix}] non-stream path=${pathname} status=${pendingRetry.reasoningSample.upstream_http_status} action=internal_retry remaining=${pendingRetry.retryRemaining}`,
+          `[upstream-unavailable] transport path=${pathname} status=fetch_failed action=internal_retry remaining=${pendingRetry.retryRemaining}`,
         );
       }
       recordUpstreamPolicyOutcome(
@@ -12253,7 +16332,20 @@ async function proxyRequest(runtime, req, res) {
         pendingRetry.upstreamPolicy.trigger,
         "retry",
       );
-      recordBlockedResponse(runtime.monitor, "non-stream");
+    } else if (pendingRetry.kind === "policy") {
+      if (config.log_match) {
+        const logPrefix = getUpstreamPolicyLogPrefix(pendingRetry.upstreamPolicy.trigger);
+        const streamKind = pendingRetry.streamKind || "non-stream";
+        logger(
+          `[${logPrefix}] ${streamKind} path=${pathname} status=${pendingRetry.reasoningSample.upstream_http_status} action=internal_retry remaining=${pendingRetry.retryRemaining}`,
+        );
+      }
+      recordUpstreamPolicyOutcome(
+        runtime.monitor,
+        pendingRetry.upstreamPolicy.trigger,
+        "retry",
+      );
+      recordBlockedResponse(runtime.monitor, pendingRetry.streamKind || "non-stream");
       finalizeModelInsights(
         runtime.monitor,
         pathname,
@@ -12296,11 +16388,69 @@ async function proxyRequest(runtime, req, res) {
       errorPayload: pendingRetry.errorPayload,
       blockedResponseAlreadyRecorded: pendingRetry.blockedResponseAlreadyRecorded,
       modelInsightsAlreadyFinalized: pendingRetry.modelInsightsAlreadyFinalized,
+      transportFailure:
+        pendingRetry.kind === "transport_policy" || pendingRetry.transportFailure === true,
     });
   };
 
+  const handlePendingRetryClientDisconnect = (pendingRetry) => {
+    const transportFailure =
+      pendingRetry.kind === "transport_policy" || pendingRetry.transportFailure === true;
+    setRequestTrackingOutcome(
+      requestTracking,
+      transportFailure ? "client_disconnected" : "inspected",
+    );
+    pendingRetry.reasoningSample.retry_trigger = null;
+    if (!pendingRetry.modelInsightsAlreadyFinalized) {
+      finalizeModelInsights(
+        runtime.monitor,
+        pathname,
+        pendingRetry.modelContext,
+        pendingRetry.errorPayload,
+      );
+    }
+    applyModelContextToReasoningSample(pendingRetry.reasoningSample, pendingRetry.modelContext);
+    finalizeReasoningBehaviorSample(pendingRetry.reasoningSample, pendingRetry.structureAccumulator, {
+      final_action: "client_disconnected",
+      client_http_status: null,
+      failure_summary: buildFailureSummary(new Error("client disconnected during retry wait")),
+      latest_log_seq: runtime.monitor.next_log_seq - 1,
+    });
+    recordReasoningBehaviorSample(runtime, pendingRetry.reasoningSample);
+  };
+
+  const handleInitialClientDisconnectBeforeDispatch = (attemptState = {}) => {
+    const modelContext =
+      attemptState.modelContext ||
+      createRequestModelContext(localConfigModel, requestJson?.model ?? null);
+    const reasoningSample =
+      attemptState.reasoningSample ||
+      buildReasoningBehaviorAttemptSample(runtime, requestTracking, 0, requestIsStream);
+    const structureAccumulator =
+      attemptState.structureAccumulator || createStructureAccumulator();
+    setRequestTrackingOutcome(requestTracking, "client_disconnected");
+    applyModelContextToReasoningSample(reasoningSample, modelContext);
+    finalizeReasoningBehaviorSample(reasoningSample, structureAccumulator, {
+      final_action: "client_disconnected",
+      client_http_status: null,
+      failure_summary: buildFailureSummary(new Error("client disconnected before upstream dispatch")),
+      latest_log_seq: runtime.monitor.next_log_seq - 1,
+    });
+    recordReasoningBehaviorSample(runtime, reasoningSample);
+  };
+
   while (true) {
-    const attemptIndex = guardRetryAttemptsUsed + (pendingRetryDispatch ? 1 : 0);
+    const retryDispatch = pendingRetryDispatch;
+    if (requestTracking.client_disconnect_signal?.aborted) {
+      pendingRetryDispatch = null;
+      if (retryDispatch) {
+        handlePendingRetryClientDisconnect(retryDispatch);
+      } else {
+        handleInitialClientDisconnectBeforeDispatch();
+      }
+      return;
+    }
+    const attemptIndex = totalRetryAttemptsUsed + (retryDispatch ? 1 : 0);
     let activeProxyRequestStarted = false;
     const abortController = new AbortController();
     const abortAttemptForClientDisconnect = () => abortController.abort();
@@ -12345,12 +16495,25 @@ async function proxyRequest(runtime, req, res) {
         requestTracking.total_deadline_at_ms =
           upstreamFetchStartedAtMs + config.latency_guard.total_timeout_ms;
       }
-      const upstreamResponseOutcomePromise = fetchUpstreamWithRetry(upstreamUrl, {
+      if (requestTracking.client_disconnect_signal?.aborted) {
+        pendingRetryDispatch = null;
+        if (retryDispatch) {
+          handlePendingRetryClientDisconnect(retryDispatch);
+        } else {
+          handleInitialClientDisconnectBeforeDispatch({
+            modelContext,
+            reasoningSample,
+            structureAccumulator,
+          });
+        }
+        return;
+      }
+      const upstreamResponseOutcomePromise = fetch(upstreamUrl, {
         method: req.method,
         headers: upstreamHeaders,
         body: requestBody.length > 0 ? requestBody : undefined,
         signal: abortController.signal,
-      }, logger).then(
+      }).then(
         (response) => ({
           response,
           error: null,
@@ -12368,13 +16531,29 @@ async function proxyRequest(runtime, req, res) {
       reasoningSample.upstream_fetch_started_at = toIsoStringOrNull(
         upstreamFetchStartedAtMs,
       );
-      guardRetryAttemptsUsed = attemptIndex;
+      markRequestLinkAttemptStarted(
+        runtime.monitor,
+        requestTracking,
+        reasoningSample,
+        upstreamFetchStartedAtMs,
+      );
+      totalRetryAttemptsUsed = attemptIndex;
+      if (retryDispatch?.retry_budget === "dedicated") {
+        const trigger = retryDispatch.upstreamPolicy?.trigger;
+        if (trigger) {
+          requestTracking.upstream_policy_retry_attempts[trigger] =
+            Number(requestTracking.upstream_policy_retry_attempts[trigger] || 0) + 1;
+        }
+      } else if (retryDispatch) {
+        guardRetryAttemptsUsed += 1;
+      }
       requestTracking.guardRetryRemaining = Math.max(
         0,
         Number(config.guard_retry_attempts || 0) - guardRetryAttemptsUsed,
       );
       requestTracking.guardRetryAttemptsUsed = guardRetryAttemptsUsed;
       reasoningSample.internal_retry_remaining = requestTracking.guardRetryRemaining;
+      reasoningSample.retry_budget_used = requestTracking.guardRetryAttemptsUsed;
       reasoningSample.retry_budget_remaining = requestTracking.guardRetryRemaining;
       runtime.monitor.total_proxy_request_count += 1;
       recordActiveProxyRequestStart(runtime.monitor, pathname);
@@ -12486,34 +16665,21 @@ async function proxyRequest(runtime, req, res) {
             latencyGuard,
           });
 
-      if (
-        handlerResult?.policyRetry &&
-        guardRetryAttemptsUsed < Number(config.guard_retry_attempts || 0)
-      ) {
+      if (handlerResult?.policyRetry) {
+        const retryDecisionFinishedAtMs = Date.now();
+        const retryDecisionLatestLogSeq = runtime.monitor.next_log_seq - 1;
         const delayCompleted = await waitForRetryDelay(
           handlerResult.retryDelayMs,
           abortController.signal,
         );
         if (!delayCompleted) {
           if (requestTracking.client_disconnect_signal?.aborted) {
-            setRequestTrackingOutcome(requestTracking, "inspected");
-            reasoningSample.retry_trigger = null;
-            finalizeModelInsights(
-              runtime.monitor,
-              pathname,
+            handlePendingRetryClientDisconnect({
+              reasoningSample,
+              structureAccumulator,
               modelContext,
-              handlerResult.errorPayload,
-            );
-            applyModelContextToReasoningSample(reasoningSample, modelContext);
-            finalizeReasoningBehaviorSample(reasoningSample, structureAccumulator, {
-              final_action: "client_disconnected",
-              client_http_status: null,
-              failure_summary: buildFailureSummary(
-                new Error("client disconnected during retry wait"),
-              ),
-              latest_log_seq: runtime.monitor.next_log_seq - 1,
+              errorPayload: handlerResult.errorPayload,
             });
-            recordReasoningBehaviorSample(runtime, reasoningSample);
             return;
           }
           if (latencyGuard.timeoutPhase) {
@@ -12535,6 +16701,15 @@ async function proxyRequest(runtime, req, res) {
           }
           throw new Error("upstream policy retry wait aborted");
         }
+        if (requestTracking.client_disconnect_signal?.aborted) {
+          handlePendingRetryClientDisconnect({
+            reasoningSample,
+            structureAccumulator,
+            modelContext,
+            errorPayload: handlerResult.errorPayload,
+          });
+          return;
+        }
         if (latencyGuard.expireTotalDeadlineIfNeeded()) {
           handleAttemptLatencyTimeout({
             runtime,
@@ -12554,16 +16729,18 @@ async function proxyRequest(runtime, req, res) {
         }
         pendingRetryDispatch = {
           kind: "policy",
+          retry_budget: handlerResult.upstreamPolicy.retry_budget || "guard",
           finalAction: `${handlerResult.upstreamPolicy.trigger}_internal_retry`,
           matchedCurrentRule: false,
           failureSummary: buildFailureSummary(null, handlerResult.errorPayload),
-          requestFinishedAtMs: Date.now(),
-          latestLogSeq: runtime.monitor.next_log_seq - 1,
+          requestFinishedAtMs: retryDecisionFinishedAtMs,
+          latestLogSeq: retryDecisionLatestLogSeq,
           blockedResponseAlreadyRecorded: false,
           modelInsightsAlreadyFinalized: false,
           upstreamPolicy: handlerResult.upstreamPolicy,
           errorPayload: handlerResult.errorPayload,
-          retryRemaining: requestTracking.guardRetryRemaining,
+          retryRemaining: handlerResult.retryRemaining,
+          streamKind: handlerResult.streamKind || "non-stream",
           latencyGuard,
           modelContext,
           reasoningSample,
@@ -12617,6 +16794,7 @@ async function proxyRequest(runtime, req, res) {
       }
       return;
     } catch (error) {
+      const transportFailure = isRetryableUpstreamFetchError(error);
       if (requestTracking.client_disconnect_signal?.aborted) {
         runtime.monitor.failed_proxy_request_count += 1;
         setRequestTrackingOutcome(requestTracking, "client_disconnected");
@@ -12632,6 +16810,9 @@ async function proxyRequest(runtime, req, res) {
       }
       latencyGuard?.expireTotalDeadlineIfNeeded({ overrideExisting: true });
       latencyGuard?.expireFirstProgressDeadlineIfNeeded();
+      if (transportFailure && !latencyGuard?.timeoutPhase) {
+        latencyGuard?.endFirstProgressWindow();
+      }
       if (latencyGuard?.timeoutPhase) {
         const timeoutResult = handleAttemptLatencyTimeout({
           runtime,
@@ -12645,6 +16826,7 @@ async function proxyRequest(runtime, req, res) {
           res,
           latencyGuard,
           upstreamStatus: reasoningSample.upstream_http_status,
+          transportFailure,
         });
         if (
           timeoutResult?.timeoutRetry &&
@@ -12663,24 +16845,137 @@ async function proxyRequest(runtime, req, res) {
             modelContext,
             reasoningSample,
             structureAccumulator,
+            transportFailure,
           };
           continue;
         }
         return;
       }
-      const failureAction = isRetryableUpstreamFetchError(error)
+      if (transportFailure && shouldInspect) {
+        const upstreamPolicy = buildTransportUpstreamUnavailablePolicy(config);
+        const retryState = getUpstreamPolicyRetryState(upstreamPolicy, requestTracking);
+        const retryDelay = resolveUpstreamPolicyRetryDelay(
+          upstreamPolicy,
+          null,
+          retryState.used,
+        );
+        const totalDeadlineRemainingMs = Number.isFinite(requestTracking.total_deadline_at_ms)
+          ? requestTracking.total_deadline_at_ms - Date.now()
+          : Number.POSITIVE_INFINITY;
+        const canPolicyRetry =
+          actionRequestsRetry(upstreamPolicy.action) &&
+          retryDelay.delayAllowed &&
+          retryDelay.retryDelayMs <= totalDeadlineRemainingMs &&
+          retryState.remaining > 0;
+        const failureSummary = buildFailureSummary(error);
+        const retryDecisionFinishedAtMs = Date.now();
+        const retryDecisionLatestLogSeq = runtime.monitor.next_log_seq - 1;
+        const transportPendingRetry = {
+          kind: "transport_policy",
+          retry_budget: "dedicated",
+          finalAction: "upstream_unavailable_internal_retry",
+          matchedCurrentRule: false,
+          failureSummary,
+          requestFinishedAtMs: retryDecisionFinishedAtMs,
+          latestLogSeq: retryDecisionLatestLogSeq,
+          blockedResponseAlreadyRecorded: false,
+          modelInsightsAlreadyFinalized: false,
+          upstreamPolicy,
+          errorPayload: null,
+          retryRemaining: retryState.remaining,
+          streamKind: requestIsStream ? "stream" : "non-stream",
+          latencyGuard,
+          modelContext,
+          reasoningSample,
+          structureAccumulator,
+        };
+
+        recordUpstreamPolicyTrigger(runtime.monitor, upstreamPolicy.trigger);
+        reasoningSample.policy_trigger = upstreamPolicy.trigger;
+        reasoningSample.policy_action = upstreamPolicy.action;
+        reasoningSample.retry_budget_used = retryState.used;
+        reasoningSample.retry_trigger = canPolicyRetry ? upstreamPolicy.trigger : null;
+        reasoningSample.retry_delay_ms = canPolicyRetry ? retryDelay.retryDelayMs : null;
+        reasoningSample.retry_after_raw = retryDelay.retryAfterRaw;
+        reasoningSample.retry_after_ms = retryDelay.retryAfterMs;
+        reasoningSample.retry_budget_remaining = retryState.remaining;
+
+        if (canPolicyRetry) {
+          const delayCompleted = await waitForRetryDelay(
+            retryDelay.retryDelayMs,
+            abortController.signal,
+          );
+          if (!delayCompleted || requestTracking.client_disconnect_signal?.aborted) {
+            if (requestTracking.client_disconnect_signal?.aborted) {
+              recordFailedProxyRequestForSample(
+                runtime.monitor,
+                requestTracking,
+                reasoningSample,
+              );
+              handlePendingRetryClientDisconnect(transportPendingRetry);
+              return;
+            }
+            if (latencyGuard?.timeoutPhase) {
+              handleAttemptLatencyTimeout({
+                runtime,
+                config,
+                monitor: runtime.monitor,
+                pathname,
+                requestTracking,
+                modelContext,
+                reasoningSample,
+                structureAccumulator,
+                res,
+                latencyGuard,
+                upstreamStatus: null,
+                transportFailure: true,
+              });
+              return;
+            }
+          }
+          if (latencyGuard?.expireTotalDeadlineIfNeeded()) {
+            handleAttemptLatencyTimeout({
+              runtime,
+              config,
+              monitor: runtime.monitor,
+              pathname,
+              requestTracking,
+              modelContext,
+              reasoningSample,
+              structureAccumulator,
+              res,
+              latencyGuard,
+              upstreamStatus: null,
+              transportFailure: true,
+            });
+            return;
+          }
+          recordFailedProxyRequestForSample(
+            runtime.monitor,
+            requestTracking,
+            reasoningSample,
+          );
+          pendingRetryDispatch = transportPendingRetry;
+          continue;
+        }
+
+        recordUpstreamPolicyOutcome(runtime.monitor, upstreamPolicy.trigger, "return_502");
+        if (config.log_match) {
+          logger(
+            `[upstream-unavailable] transport path=${pathname} status=fetch_failed action=return_status_502`,
+          );
+        }
+      }
+      const failureAction = transportFailure
         ? "upstream_fetch_failed"
         : error?.code === "request_body_limit_exceeded"
           ? "request_rejected"
           : "gateway_error";
-      if (!inspectedReasoningSamples.has(reasoningSample)) {
-        runtime.monitor.failed_proxy_request_count += 1;
-        setRequestTrackingOutcome(requestTracking, "failed");
-      }
+      recordFailedProxyRequestForSample(runtime.monitor, requestTracking, reasoningSample);
       applyModelContextToReasoningSample(reasoningSample, modelContext);
       finalizeReasoningBehaviorSample(reasoningSample, structureAccumulator, {
         final_action: failureAction,
-        client_http_status: isRetryableUpstreamFetchError(error)
+        client_http_status: transportFailure
           ? 502
           : Number.isInteger(error?.statusCode)
             ? error.statusCode
