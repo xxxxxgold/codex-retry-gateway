@@ -471,6 +471,43 @@ function Test-GatewayProcessIdentity {
   }
 }
 
+function Wait-GatewayInterceptErrorWrites {
+  param(
+    [Parameter(Mandatory = $true)]
+    $GatewayConfig,
+    [int]$TimeoutMilliseconds = 2500
+  )
+
+  $gatewayBaseUrl = Get-GatewayBaseUrlFromConfig -GatewayConfig $GatewayConfig
+  if ([string]::IsNullOrWhiteSpace([string]$gatewayBaseUrl)) {
+    return
+  }
+
+  $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
+  $url = $gatewayBaseUrl.TrimEnd("/") + "/__codex_retry_gateway/api/intercept-errors?group_limit=1&per_group_limit=1"
+  while ([DateTime]::UtcNow -lt $deadline) {
+    try {
+      $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 1 -Headers @{ "Cache-Control" = "no-store" }
+      if ($response.StatusCode -lt 200 -or $response.StatusCode -ge 300) {
+        return
+      }
+      $payload = $response.Content | ConvertFrom-Json
+      $okProperty = $payload.PSObject.Properties["ok"]
+      $pendingProperty = $payload.PSObject.Properties["pending_write"]
+      if ($null -eq $okProperty -or -not [bool]$okProperty.Value -or $null -eq $pendingProperty) {
+        return
+      }
+      $statusProperty = $payload.PSObject.Properties["persistence_status"]
+      if (-not [bool]$pendingProperty.Value -or ($null -ne $statusProperty -and [string]$statusProperty.Value -eq "degraded")) {
+        return
+      }
+    } catch {
+      return
+    }
+    Start-Sleep -Milliseconds 50
+  }
+}
+
 function Stop-FailedGatewayStart {
   param(
     [Parameter(Mandatory = $true)]

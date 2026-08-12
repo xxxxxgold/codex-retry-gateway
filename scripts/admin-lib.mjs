@@ -11,6 +11,9 @@ export const DEFAULT_CODEX_CONFIG_PATH = path.join(os.homedir(), ".codex", "conf
 export const DEFAULT_LISTEN_HOST = "127.0.0.1";
 export const DEFAULT_LISTEN_PORT = 4610;
 export const DEFAULT_HEALTH_PATH = "/__codex_retry_gateway/health";
+const INTERCEPT_ERRORS_API_PATH = "/__codex_retry_gateway/api/intercept-errors";
+const STOP_INTERCEPT_WRITE_DRAIN_TIMEOUT_MS = 2500;
+const STOP_INTERCEPT_WRITE_POLL_INTERVAL_MS = 50;
 export const DEFAULT_REQUEST_BODY_LIMIT_BYTES = 100 * 1024 * 1024;
 export const LEGACY_REQUEST_BODY_LIMIT_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_INTERCEPT_RULE_MODE = "reasoning_tokens";
@@ -360,6 +363,48 @@ async function isGatewayHealthy(gatewayConfig, expectedProcessId = null, timeout
   }
 }
 
+async function waitForGatewayInterceptErrorWrites(
+  gatewayConfig,
+  timeoutMs = STOP_INTERCEPT_WRITE_DRAIN_TIMEOUT_MS,
+) {
+  const baseUrl = getGatewayBaseUrlFromConfig(gatewayConfig);
+  if (!baseUrl) {
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), Math.min(500, remainingMs));
+    try {
+      const response = await fetch(
+        `${baseUrl}${INTERCEPT_ERRORS_API_PATH}?group_limit=1&per_group_limit=1`,
+        { cache: "no-store", signal: controller.signal },
+      );
+      if (!response.ok) {
+        return;
+      }
+      const payload = await response.json();
+      if (payload?.ok !== true || typeof payload.pending_write !== "boolean") {
+        return;
+      }
+      if (!payload.pending_write || payload.persistence_status === "degraded") {
+        return;
+      }
+    } catch {
+      return;
+    } finally {
+      clearTimeout(timeout);
+    }
+    await new Promise((resolve) => {
+      setTimeout(
+        resolve,
+        Math.min(STOP_INTERCEPT_WRITE_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())),
+      );
+    });
+  }
+}
+
 async function readGatewayRuntimeConfig(baseUrl, expectedProcessId, timeoutMs = 1500) {
   if (!baseUrl || !Number.isInteger(expectedProcessId)) {
     return null;
@@ -593,6 +638,7 @@ export async function stopGateway({
     if (!verifiedGatewayProcess) {
       throw new Error(`Gateway PID could not be verified and was not stopped: ${gatewayPid}`);
     }
+    await waitForGatewayInterceptErrorWrites(gatewayConfig);
     try {
       process.kill(gatewayPid);
     } catch {

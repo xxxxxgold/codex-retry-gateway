@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import http from "node:http";
-import { copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
 import { TextDecoder } from "node:util";
@@ -17,6 +17,7 @@ const STATUS_API_PATH = `${ADMIN_BASE_PATH}/api/status`;
 const CONFIG_API_PATH = `${ADMIN_BASE_PATH}/api/config`;
 const LOGS_API_PATH = `${ADMIN_BASE_PATH}/api/logs`;
 const REQUEST_LINKS_API_PATH = `${ADMIN_BASE_PATH}/api/request-links`;
+const INTERCEPT_ERRORS_API_PATH = `${ADMIN_BASE_PATH}/api/intercept-errors`;
 const REASONING_BEHAVIOR_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/reasoning`;
 const REASONING_BEHAVIOR_EXPORT_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/reasoning/export`;
 const HISTORICAL_IMPORT_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/imports`;
@@ -254,6 +255,19 @@ const LOG_ENTRY_LIMIT = 2000;
 const REQUEST_LINK_ENTRY_LIMIT = 100;
 const REQUEST_LINK_ATTEMPT_LIMIT = 25;
 const REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES = 64 * 1024;
+const CODEX_TURN_METADATA_HEADER_LIMIT = 4096;
+const CODEX_TURN_IDENTIFIER_LIMIT = 256;
+const INTERCEPT_ERROR_SCHEMA_VERSION = 1;
+const INTERCEPT_ERROR_RETENTION_DAYS = 7;
+const INTERCEPT_ERROR_MAX_RECORDS = 2000;
+const INTERCEPT_ERROR_MAX_FILE_BYTES = 16 * 1024 * 1024;
+const INTERCEPT_ERROR_MAX_LOADED_RECORDS = INTERCEPT_ERROR_MAX_RECORDS * 2;
+const INTERCEPT_ERROR_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const INTERCEPT_ERROR_TEST_MAX_WRITE_DELAY_MS = 5000;
+const INTERCEPT_ERROR_DEFAULT_GROUP_LIMIT = 100;
+const INTERCEPT_ERROR_MAX_GROUP_LIMIT = 200;
+const INTERCEPT_ERROR_DEFAULT_PER_GROUP_LIMIT = 50;
+const INTERCEPT_ERROR_MAX_PER_GROUP_LIMIT = 100;
 const SENSITIVE_QUERY_PARAM_TOKENS = new Set([
   "auth",
   "authorization",
@@ -1585,6 +1599,54 @@ function getHeaderValue(headers = {}, targetKey) {
   return "";
 }
 
+function normalizeCodexTurnIdentifier(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = value.trim();
+  if (
+    !normalized ||
+    normalized.length > CODEX_TURN_IDENTIFIER_LIMIT ||
+    /[\u0000-\u001f\u007f-\u009f]/.test(normalized)
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function parseCodexTurnMetadataHeader(headers = {}) {
+  const rawValue = getHeaderValue(headers, "x-codex-turn-metadata");
+  if (!rawValue || rawValue.length > CODEX_TURN_METADATA_HEADER_LIMIT) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawValue);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractCodexTurnIdentifiers(headers = {}, requestJson = null) {
+  const headerMetadata = parseCodexTurnMetadataHeader(headers);
+  const bodyMetadata =
+    requestJson?.metadata &&
+    typeof requestJson.metadata === "object" &&
+    !Array.isArray(requestJson.metadata)
+      ? requestJson.metadata
+      : null;
+  return {
+    session_id:
+      normalizeCodexTurnIdentifier(headerMetadata?.session_id) ||
+      normalizeCodexTurnIdentifier(bodyMetadata?.session_id),
+    turn_id:
+      normalizeCodexTurnIdentifier(headerMetadata?.turn_id) ||
+      normalizeCodexTurnIdentifier(bodyMetadata?.turn_id),
+  };
+}
+
 function includesAnyContextCompactionMarker(value) {
   const normalized = `${value || ""}`.trim().toLowerCase();
   return Boolean(normalized) && CONTEXT_COMPACTION_MARKERS.some((marker) => normalized.includes(marker));
@@ -1640,6 +1702,22 @@ function createHistoricalImportState() {
     next_job_sequence: 1,
     jobs: new Map(),
     last_summary: null,
+  };
+}
+
+function createInterceptErrorStore() {
+  return {
+    records: [],
+    records_by_attempt_id: new Map(),
+    generation: 0,
+    persisted_generation: 0,
+    write_queue: Promise.resolve(),
+    write_scheduled: false,
+    write_requested: false,
+    last_persisted_at: null,
+    last_error_at: null,
+    degraded: false,
+    pruned_records: 0,
   };
 }
 
@@ -1874,6 +1952,47 @@ function responsePayloadIncludesText(payload, bodyBuffer, predicate) {
     parts.push(bodyBuffer.toString("utf8"));
   }
   return parts.some((part) => predicate(String(part).toLowerCase()));
+}
+
+// 拦截记录只保留实际触发策略的上游错误响应预览，不采集请求正文或正常响应。
+function buildInterceptErrorContentPreview(bodyBuffer, contentType, totalBytes = bodyBuffer?.length) {
+  if (!Buffer.isBuffer(bodyBuffer)) {
+    return null;
+  }
+  const captured = bodyBuffer.subarray(
+    0,
+    Math.min(bodyBuffer.length, REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES),
+  );
+  return buildRequestLinkContentPreview(captured, {
+    contentType,
+    totalBytes,
+    complete: true,
+  });
+}
+
+// 流式策略错误只保留前缀，避免为了观测错误正文额外拼接整条上游流。
+function buildInterceptErrorStreamContentPreview(chunks, contentType) {
+  let totalBytes = 0;
+  let capturedBytes = 0;
+  const capturedChunks = [];
+  for (const chunk of Array.isArray(chunks) ? chunks : []) {
+    if (!Buffer.isBuffer(chunk)) {
+      continue;
+    }
+    totalBytes += chunk.length;
+    const remaining = REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES - capturedBytes;
+    if (remaining <= 0) {
+      continue;
+    }
+    const captured = Buffer.from(chunk.subarray(0, remaining));
+    capturedChunks.push(captured);
+    capturedBytes += captured.length;
+  }
+  return buildInterceptErrorContentPreview(
+    Buffer.concat(capturedChunks, capturedBytes),
+    contentType,
+    totalBytes,
+  );
 }
 
 function normalizeUpstreamErrorDiscriminator(value) {
@@ -2317,6 +2436,7 @@ function completeReasoningBehaviorSample({
   matchedCurrentRule = false,
   blockedByGateway = false,
   failureSummary = null,
+  upstreamErrorContent = null,
   requestFinishedAtMs = null,
   latestLogSeq = null,
 }) {
@@ -2327,6 +2447,7 @@ function completeReasoningBehaviorSample({
     matched_current_rule: matchedCurrentRule,
     blocked_by_gateway: blockedByGateway,
     failure_summary: failureSummary,
+    upstream_error_content: upstreamErrorContent,
     request_finished_at_ms: Number.isFinite(requestFinishedAtMs)
       ? requestFinishedAtMs
       : undefined,
@@ -2604,6 +2725,8 @@ function buildReasoningBehaviorAttemptSample(runtime, requestTracking, attemptIn
     path: requestTracking.pathname,
     method: requestTracking.method,
     is_streaming: Boolean(requestIsStream),
+    session_id: normalizeCodexTurnIdentifier(requestTracking?.session_id),
+    turn_id: normalizeCodexTurnIdentifier(requestTracking?.turn_id),
     request_kind: requestTracking.request_kind || REQUEST_KIND_NORMAL,
     intercept_exempt_reason: requestTracking.intercept_exempt_reason || null,
     request_model: requestModel,
@@ -2689,6 +2812,7 @@ function buildReasoningBehaviorAttemptSample(runtime, requestTracking, attemptIn
     system_fingerprint: null,
     service_tier: null,
     failure_summary: null,
+    upstream_error_content: null,
     evidence_log_seq_range: null,
   };
 }
@@ -2860,6 +2984,8 @@ function finalizeReasoningBehaviorSample(sample, structure, overrides = {}) {
       ? sample.upstream_http_status
       : overrides.upstream_http_status;
   sample.failure_summary = overrides.failure_summary || sample.failure_summary;
+  sample.upstream_error_content =
+    overrides.upstream_error_content || sample.upstream_error_content;
   sample.evidence_log_seq_range = overrides.evidence_log_seq_range || {
     from: sample.evidence_log_seq_range?.from ?? null,
     to: overrides.latest_log_seq ?? null,
@@ -2906,6 +3032,7 @@ function clonePlainSample(sample) {
         ? sample.request_payload_excerpt
         : redactEncryptedContentText(sample.request_payload_excerpt),
     failure_summary: sample.failure_summary ? { ...sample.failure_summary } : null,
+    upstream_error_content: cloneRequestLinkContentPreview(sample.upstream_error_content),
     event_type_counts: { ...(sample.event_type_counts || {}) },
     response_item_type_counts: { ...(sample.response_item_type_counts || {}) },
     evidence_log_seq_range: sample.evidence_log_seq_range
@@ -3517,6 +3644,7 @@ function scheduleReasoningBehaviorFlush(runtime, dateKey) {
 function recordReasoningBehaviorSample(runtime, sample) {
   const normalizedSample = clonePlainSample(sample);
   syncRequestLinkFromReasoningSample(runtime.monitor, normalizedSample);
+  recordInterceptErrorSample(runtime, normalizedSample);
   runtime.reasoningBehavior.recent_samples.unshift(normalizedSample);
   if (runtime.reasoningBehavior.recent_samples.length > REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT) {
     runtime.reasoningBehavior.recent_samples.length = REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT;
@@ -6787,6 +6915,7 @@ function buildRuntimePaths(configPath, logPath) {
     statePath: path.join(stateRoot, "state.json"),
     pidPath: path.join(stateRoot, "gateway.pid"),
     analyticsRoot: path.join(stateRoot, "analytics"),
+    interceptErrorsPath: path.join(stateRoot, "intercept-errors.json"),
     configPath,
     logPath,
   };
@@ -7113,6 +7242,7 @@ function buildManagementHtml() {
     configPath: CONFIG_API_PATH,
     logsPath: LOGS_API_PATH,
     requestLinksPath: REQUEST_LINKS_API_PATH,
+    interceptErrorsPath: INTERCEPT_ERRORS_API_PATH,
     restorePath: RESTORE_API_PATH,
   };
 
@@ -7812,21 +7942,6 @@ function buildManagementHtml() {
         color: #9e2f21;
       }
 
-      .request-links-limit-field {
-        flex: 0 0 112px;
-        gap: 5px;
-      }
-
-      .request-links-limit-field label {
-        font-size: 12px;
-      }
-
-      .request-links-limit-field input {
-        min-height: 36px;
-        padding: 7px 10px;
-        border-radius: 12px;
-      }
-
       .request-links-groups {
         display: grid;
         gap: 18px;
@@ -7904,8 +8019,8 @@ function buildManagementHtml() {
       .request-link-button {
         display: grid;
         grid-template-columns:
-          minmax(0, 1.7fr) 82px 86px minmax(0, 0.9fr) 52px
-          minmax(0, 1fr) 80px 68px;
+          minmax(0, 1.55fr) minmax(96px, 0.95fr) 82px 86px minmax(0, 0.8fr) 52px
+          minmax(0, 0.95fr) 80px 68px;
         gap: 8px;
         align-items: center;
       }
@@ -8000,6 +8115,20 @@ function buildManagementHtml() {
         white-space: nowrap;
       }
 
+      .request-link-session {
+        display: block;
+        min-width: 0;
+        margin-top: 3px;
+        overflow: hidden;
+        color: var(--muted);
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 10px;
+        line-height: 1.35;
+        text-align: center;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
       .request-link-cell {
         display: flex;
         flex-direction: column;
@@ -8026,6 +8155,22 @@ function buildManagementHtml() {
 
       .request-link-token-cell {
         overflow-wrap: anywhere;
+      }
+
+      .request-link-model-cell {
+        gap: 4px;
+      }
+
+      .request-link-model-name {
+        display: block;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .request-link-reasoning-effort-badge {
+        white-space: nowrap;
       }
 
       .request-link-token-badges {
@@ -8212,6 +8357,178 @@ function buildManagementHtml() {
         color: var(--muted);
         font-size: 13px;
         text-align: center;
+      }
+
+      .intercept-errors-section {
+        min-width: 0;
+        margin: 24px 0 22px;
+        padding-top: 20px;
+        border-top: 1px solid var(--line);
+      }
+
+      .intercept-errors-heading {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 6px;
+      }
+
+      .intercept-errors-heading h3 {
+        margin: 0;
+        font-size: 14px;
+        line-height: 1.4;
+        letter-spacing: 0;
+      }
+
+      .intercept-errors-meta {
+        margin: 0 0 10px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.55;
+      }
+
+      .intercept-errors-meta[data-tone="error"] {
+        color: #9e2f21;
+      }
+
+      .intercept-errors-list {
+        display: grid;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .intercept-errors-empty {
+        margin: 0;
+        padding: 22px 12px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--muted);
+        background: var(--panel-strong);
+        font-size: 13px;
+        text-align: center;
+      }
+
+      .intercept-error-group {
+        min-width: 0;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel-strong);
+      }
+
+      .intercept-error-group summary {
+        display: grid;
+        grid-template-columns:
+          minmax(0, 1.6fr) 72px 132px minmax(0, 1fr) minmax(0, 0.9fr);
+        gap: 10px;
+        align-items: center;
+        min-height: 54px;
+        padding: 9px 12px;
+        cursor: pointer;
+      }
+
+      .intercept-error-group summary:hover {
+        background: rgba(31, 111, 95, 0.055);
+      }
+
+      .intercept-error-group summary:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: -2px;
+      }
+
+      .intercept-error-summary-cell {
+        min-width: 0;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.45;
+        text-align: center;
+      }
+
+      .intercept-error-summary-cell strong,
+      .intercept-error-session {
+        display: block;
+        min-width: 0;
+        overflow: hidden;
+        color: var(--ink);
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 11px;
+        font-weight: 700;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .intercept-error-summary-label {
+        display: block;
+        margin-bottom: 2px;
+        font-size: 10px;
+        font-weight: 700;
+      }
+
+      .intercept-error-records-meta {
+        margin: 0;
+        padding: 9px 12px;
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+
+      .intercept-error-records-wrap {
+        max-width: 100%;
+        overflow-x: auto;
+        border-top: 1px solid var(--line);
+      }
+
+      .intercept-error-records-table {
+        width: 100%;
+        min-width: 1260px;
+        border-collapse: collapse;
+        font-size: 11px;
+      }
+
+      .intercept-error-records-table th,
+      .intercept-error-records-table td {
+        padding: 8px 9px;
+        border-bottom: 1px solid var(--line);
+        text-align: center;
+        vertical-align: middle;
+      }
+
+      .intercept-error-records-table tbody tr:last-child td {
+        border-bottom: 0;
+      }
+
+      .intercept-error-records-table td {
+        font-family: "Cascadia Code", "Consolas", monospace;
+        overflow-wrap: anywhere;
+      }
+
+      @media (max-width: 1100px) {
+        .intercept-error-group summary {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+
+        .intercept-error-summary-cell:first-child {
+          grid-column: span 2;
+        }
+      }
+
+      @media (max-width: 620px) {
+        .intercept-errors-heading {
+          align-items: flex-start;
+          flex-direction: column;
+          gap: 4px;
+        }
+
+        .intercept-error-group summary {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          padding: 10px;
+        }
+
+        .intercept-error-summary-cell:first-child {
+          grid-column: 1 / -1;
+        }
       }
 
       .request-link-dialog {
@@ -8453,7 +8770,7 @@ function buildManagementHtml() {
         }
 
         .request-link-button {
-          grid-template-columns: minmax(0, 1.8fr) 86px 94px minmax(132px, 0.9fr);
+          grid-template-columns: minmax(0, 1.45fr) minmax(118px, 0.95fr) 86px 94px;
           gap: 9px 12px;
         }
 
@@ -8474,11 +8791,6 @@ function buildManagementHtml() {
           gap: 4px;
         }
 
-        .request-links-limit-field {
-          flex-basis: auto;
-          width: 112px;
-        }
-
         .request-link-button {
           grid-template-columns: repeat(2, minmax(0, 1fr));
           gap: 9px 12px;
@@ -8491,29 +8803,34 @@ function buildManagementHtml() {
           grid-row: 1;
         }
 
+        .request-link-model-cell {
+          grid-column: 1 / -1;
+          grid-row: 2;
+        }
+
         .request-link-status-cell {
           grid-column: 1;
-          grid-row: 2;
+          grid-row: 3;
         }
 
         .request-link-intercept-cell {
           grid-column: 2;
-          grid-row: 2;
+          grid-row: 3;
         }
 
         .request-link-http-cell,
         .request-link-attempt-cell {
-          grid-row: 3;
+          grid-row: 4;
         }
 
         .request-link-token-cell {
           grid-column: 1 / -1;
-          grid-row: 4;
+          grid-row: 5;
         }
 
         .request-link-tps-cell,
         .request-link-duration-cell {
-          grid-row: 5;
+          grid-row: 6;
         }
 
         .request-link-url {
@@ -9428,10 +9745,6 @@ function buildManagementHtml() {
                 <p class="live-subtitle">实时请求链接</p>
                 <p class="live-meta" id="requestLinksMeta" aria-live="polite">正在读取请求链接...</p>
               </div>
-              <div class="field request-links-limit-field">
-                <label for="requestLinksLimitInput">显示条数</label>
-                <input id="requestLinksLimitInput" type="number" min="1" max="100" step="1" value="100" inputmode="numeric" />
-              </div>
             </div>
             <div class="request-links-groups" id="requestLinksTables">
               <section class="request-links-group" data-request-links-group="active" aria-labelledby="requestLinksActiveTitle">
@@ -9448,6 +9761,7 @@ function buildManagementHtml() {
                 <div class="request-links-table">
                   <div class="request-links-table-head" aria-hidden="true">
                     <span>请求</span>
+                    <span>模型 / 思考强度</span>
                     <span>状态</span>
                     <span>拦截</span>
                     <span>状态码</span>
@@ -9471,6 +9785,7 @@ function buildManagementHtml() {
                 <div class="request-links-table">
                   <div class="request-links-table-head" aria-hidden="true">
                     <span>请求</span>
+                    <span>模型 / 思考强度</span>
                     <span>状态</span>
                     <span>拦截</span>
                     <span>状态码</span>
@@ -9494,6 +9809,7 @@ function buildManagementHtml() {
                 <div class="request-links-table">
                   <div class="request-links-table-head" aria-hidden="true">
                     <span>请求</span>
+                    <span>模型 / 思考强度</span>
                     <span>状态</span>
                     <span>拦截</span>
                     <span>状态码</span>
@@ -9508,6 +9824,16 @@ function buildManagementHtml() {
                 </div>
               </section>
             </div>
+            <section class="intercept-errors-section" aria-labelledby="interceptErrorsTitle">
+              <div class="intercept-errors-heading">
+                <h3 id="interceptErrorsTitle">拦截报错</h3>
+                <span class="request-links-group-count">最近 7 天 / 最多 2000 条</span>
+              </div>
+              <p class="intercept-errors-meta" id="interceptErrorsMeta" aria-live="polite">正在读取拦截报错...</p>
+              <div class="intercept-errors-list" id="interceptErrorsList">
+                <p class="intercept-errors-empty">正在读取拦截报错...</p>
+              </div>
+            </section>
             <p class="live-subtitle">日志明细</p>
             <p class="live-meta" id="logsMeta">正在读取日志...</p>
             <pre class="log-output" id="logsOutput">正在读取日志...</pre>
@@ -10195,7 +10521,6 @@ function buildManagementHtml() {
         historicalImportSessionsBody: document.getElementById('historicalImportSessionsBody'),
         statsFootnote: document.getElementById('statsFootnote'),
         requestLinksMeta: document.getElementById('requestLinksMeta'),
-        requestLinksLimitInput: document.getElementById('requestLinksLimitInput'),
         requestLinksTables: document.getElementById('requestLinksTables'),
         requestLinksActiveList: document.getElementById('requestLinksActiveList'),
         requestLinksSuccessList: document.getElementById('requestLinksSuccessList'),
@@ -10204,6 +10529,8 @@ function buildManagementHtml() {
         requestLinksSuccessCount: document.getElementById('requestLinksSuccessCount'),
         requestLinksFailureCount: document.getElementById('requestLinksFailureCount'),
         requestLinksActiveProxyCount: document.getElementById('requestLinksActiveProxyCount'),
+        interceptErrorsMeta: document.getElementById('interceptErrorsMeta'),
+        interceptErrorsList: document.getElementById('interceptErrorsList'),
         requestLinkDetailDialog: document.getElementById('requestLinkDetailDialog'),
         requestLinkDetailTitle: document.getElementById('requestLinkDetailTitle'),
         requestLinkDetailMeta: document.getElementById('requestLinkDetailMeta'),
@@ -10215,9 +10542,7 @@ function buildManagementHtml() {
         themeToggleText: document.getElementById('themeToggleText'),
       };
       const themeStorageKey = 'codexRetryGatewayTheme';
-      const requestLinksLimitStorageKey = 'codexRetryGatewayRequestLinksLimit';
       let hasLoadedForm = false;
-      let requestLinksLimit = 100;
       let lastLogSeq = 0;
       let lastGatewayStartedAt = null;
       let logsNeedFullReload = false;
@@ -10233,11 +10558,12 @@ function buildManagementHtml() {
       let latestReasoningRecentSampleRows = [];
       let reasoningExportPollTimer = null;
       let historicalImportPollTimer = null;
-      let requestLinksLimitApplyTimer = null;
       let openRequestLinkDetailSeq = null;
       let requestLinkDetailLoadSequence = 0;
       const openSuspiciousEvidenceSampleKeys = new Set();
       const openProbeEvidenceSampleKeys = new Set();
+      const openInterceptErrorGroupKeys = new Set();
+      const latestInterceptErrorGroups = new Map();
 
       function applyTheme(theme) {
         const nextTheme = theme === 'dark' ? 'dark' : 'light';
@@ -10594,36 +10920,6 @@ function buildManagementHtml() {
           return 'reasoning_tokens 命中 ' + values.join(' / ');
         } catch {
           return 'reasoning_tokens 命中当前输入值';
-        }
-      }
-
-      function normalizeRequestLinksLimit(value) {
-        const normalized = String(value ?? '').trim();
-        if (!/^-?\\d+$/.test(normalized)) {
-          return 100;
-        }
-        const parsed = Number(normalized);
-        if (!Number.isInteger(parsed)) {
-          return 100;
-        }
-        return Math.min(100, Math.max(1, parsed));
-      }
-
-      function getStoredRequestLinksLimit() {
-        try {
-          return normalizeRequestLinksLimit(
-            window.localStorage.getItem(requestLinksLimitStorageKey),
-          );
-        } catch {
-          return 100;
-        }
-      }
-
-      function storeRequestLinksLimit(limit) {
-        try {
-          window.localStorage.setItem(requestLinksLimitStorageKey, String(limit));
-        } catch {
-          // 浏览器禁用本地存储时，显示条数仍在当前页面会话内生效。
         }
       }
 
@@ -11863,7 +12159,7 @@ function buildManagementHtml() {
           ['input', '输入', getRequestLinkDisplayedInputTokens(tokens), 'info'],
           ['cached_input', '缓存输入', tokens.cached_input_tokens, 'success'],
           ['cache_creation', '缓存创建', tokens.cache_creation_input_tokens, 'warning'],
-          ['reasoning', '推理', tokens.reasoning_tokens, 'info'],
+          ['reasoning', '推理Token', tokens.reasoning_tokens, 'info'],
           ['output', '输出', tokens.output_tokens, 'success'],
           ['total', '总计', tokens.total_tokens, 'neutral'],
         ];
@@ -11946,6 +12242,34 @@ function buildManagementHtml() {
         const cellValue = document.createElement('strong');
         cellValue.textContent = value;
         cell.append(cellLabel, cellValue);
+        return cell;
+      }
+
+      // 列表摘要复用请求模型，并将可用思考强度显示为独立圆角标签。
+      function createRequestLinkModelCell(entry) {
+        const cell = document.createElement('div');
+        cell.className = 'request-link-cell request-link-model-cell';
+        const cellLabel = document.createElement('span');
+        cellLabel.className = 'request-link-cell-label';
+        cellLabel.textContent = '模型 / 思考强度';
+
+        const model = document.createElement('strong');
+        model.className = 'request-link-model-name';
+        const modelName = typeof entry?.model === 'string' ? entry.model.trim() : '';
+        model.textContent = modelName || '-';
+        model.title = modelName || '-';
+        cell.append(cellLabel, model);
+
+        const reasoningEffort = getRequestLinkReasoningEffortLabel(entry?.reasoning_effort);
+        if (reasoningEffort !== '-') {
+          const effortBadge = createRequestLinkBadge(
+            reasoningEffort,
+            'warning',
+            'request-link-reasoning-effort-badge',
+          );
+          effortBadge.dataset.kind = 'reasoning_effort';
+          cell.appendChild(effortBadge);
+        }
         return cell;
       }
 
@@ -12065,8 +12389,24 @@ function buildManagementHtml() {
         url.className = 'request-link-url';
         url.textContent = String(entry?.url || '-');
         url.title = String(entry?.url || '-');
+        const session = document.createElement('span');
+        session.className = 'request-link-session';
+        const sessionId = typeof entry?.session_id === 'string'
+          ? entry.session_id.trim()
+          : '';
+        if (sessionId) {
+          const boundedSessionId = sessionId.length > 28
+            ? sessionId.slice(0, 16) + '...' + sessionId.slice(-8)
+            : sessionId;
+          session.textContent = 'Session ' + boundedSessionId;
+          session.title = sessionId;
+        }
         requestMainHead.append(method, time);
-        requestMain.append(url, requestMainHead);
+        requestMain.append(url);
+        if (sessionId) {
+          requestMain.appendChild(session);
+        }
+        requestMain.appendChild(requestMainHead);
 
         const interceptCell = document.createElement('div');
         interceptCell.className = 'request-link-intercept-cell';
@@ -12088,6 +12428,7 @@ function buildManagementHtml() {
 
         button.append(
           requestMain,
+          createRequestLinkModelCell(entry),
           statusCell,
           interceptCell,
           createRequestLinkHttpCell(entry),
@@ -12178,7 +12519,7 @@ function buildManagementHtml() {
         refs.requestLinksMeta.textContent =
           '已保留 ' +
           String(totalEntries) +
-          ' 条请求，当前显示最近 ' +
+          ' 条请求，当前全部显示 ' +
           String(entries.length) +
           ' 条；正在请求 ' +
           String(requestLinkGroups.active.entries.length) +
@@ -12189,6 +12530,321 @@ function buildManagementHtml() {
           '，最新序号 ' +
           String(latestSeq) +
           '。';
+      }
+
+      function getInterceptErrorOutcomeLabel(value) {
+        if (value === 'recovered') {
+          return '已恢复';
+        }
+        if (value === 'failed') {
+          return '请求失败';
+        }
+        return '结果未知';
+      }
+
+      function getInterceptErrorOutcomeTone(value) {
+        if (value === 'recovered') {
+          return 'success';
+        }
+        if (value === 'failed') {
+          return 'danger';
+        }
+        return 'warning';
+      }
+
+      function formatInterceptErrorHttp(record) {
+        const clientStatus = Number.isInteger(record?.client_http_status)
+          ? '客户端 ' + String(record.client_http_status)
+          : null;
+        const upstreamStatus = Number.isInteger(record?.upstream_http_status)
+          ? '上游 ' + String(record.upstream_http_status)
+          : null;
+        return [clientStatus, upstreamStatus].filter(Boolean).join(' / ') || '-';
+      }
+
+      function formatInterceptErrorPolicy(record) {
+        const parts = [];
+        if (record?.policy_trigger) {
+          parts.push(String(record.policy_trigger));
+        }
+        if (record?.policy_action) {
+          parts.push(String(record.policy_action));
+        }
+        if (record?.retry_trigger) {
+          const delay = Number.isInteger(record?.retry_delay_ms)
+            ? ' ' + String(record.retry_delay_ms) + 'ms'
+            : '';
+          parts.push('retry ' + String(record.retry_trigger) + delay);
+        }
+        if (record?.timeout_phase) {
+          parts.push('timeout ' + String(record.timeout_phase));
+        }
+        return parts.join(' / ') || '-';
+      }
+
+      function createInterceptErrorSummaryCell(label, value, options) {
+        const cell = document.createElement('span');
+        cell.className = 'intercept-error-summary-cell';
+        const caption = document.createElement('span');
+        caption.className = 'intercept-error-summary-label';
+        caption.textContent = label;
+        const content = document.createElement('strong');
+        content.textContent = value === null || value === undefined || value === ''
+          ? '-'
+          : String(value);
+        if (options?.title) {
+          content.title = String(options.title);
+        }
+        if (options?.session) {
+          content.className = 'intercept-error-session';
+        }
+        cell.append(caption, content);
+        return cell;
+      }
+
+      function createInterceptErrorContentSection(content) {
+        const section = document.createElement('section');
+        section.className = 'request-link-detail-section';
+        const heading = document.createElement('h4');
+        heading.textContent = '上游返回报错内容';
+        section.appendChild(heading);
+        if (!content) {
+          const empty = document.createElement('p');
+          empty.className = 'request-link-detail-loading';
+          empty.textContent = '该次拦截没有可展示的上游返回内容。';
+          section.appendChild(empty);
+          return section;
+        }
+        const meta = document.createElement('p');
+        meta.className = 'request-link-content-meta';
+        const metaParts = [
+          content.content_type || '内容类型未知',
+          Number.isInteger(content.captured_bytes) && Number.isInteger(content.byte_length)
+            ? content.truncated
+              ? '已保留 ' + String(content.captured_bytes) + ' / 原始 ' + String(content.byte_length) + ' 字节'
+              : String(content.byte_length) + ' 字节'
+            : '大小未知',
+          content.complete ? '传输已结束' : '传输尚未结束',
+          '未脱敏内容',
+        ];
+        if (content.truncated) {
+          metaParts.push('内容已截断');
+        }
+        if (content.binary) {
+          metaParts.push('二进制内容');
+        }
+        for (const value of metaParts) {
+          const item = document.createElement('span');
+          item.textContent = value;
+          meta.appendChild(item);
+        }
+        const viewer = document.createElement('pre');
+        viewer.className = 'request-link-content-viewer';
+        viewer.textContent = formatRequestLinkContentText(content) || '（空内容）';
+        section.append(meta, viewer);
+        return section;
+      }
+
+      function openInterceptErrorContent(record) {
+        if (!refs.requestLinkDetailDialog || !refs.requestLinkDetailBody) {
+          return;
+        }
+        openRequestLinkDetailSeq = null;
+        requestLinkDetailLoadSequence += 1;
+        if (!refs.requestLinkDetailDialog.open) {
+          if (typeof refs.requestLinkDetailDialog.showModal === 'function') {
+            refs.requestLinkDetailDialog.showModal();
+          } else {
+            refs.requestLinkDetailDialog.setAttribute('open', '');
+          }
+        }
+        refs.requestLinkDetailTitle.textContent = '拦截报错返回内容';
+        refs.requestLinkDetailMeta.textContent =
+          String(record?.classification || '-') + ' · ' + formatTimestamp(record?.occurred_at);
+        refs.requestLinkDetailBody.textContent = '';
+        refs.requestLinkDetailBody.appendChild(
+          createInterceptErrorContentSection(record?.upstream_error_content),
+        );
+      }
+
+      function createInterceptErrorGroup(group) {
+        const details = document.createElement('details');
+        details.className = 'intercept-error-group';
+        const groupKey = String(group?.group_key || '');
+        details.dataset.interceptErrorGroupKey = groupKey;
+        details.open = openInterceptErrorGroupKeys.has(groupKey);
+        details.addEventListener('toggle', () => {
+          if (!groupKey) {
+            return;
+          }
+          if (details.open) {
+            openInterceptErrorGroupKeys.add(groupKey);
+          } else {
+            openInterceptErrorGroupKeys.delete(groupKey);
+          }
+        });
+
+        const summary = document.createElement('summary');
+        const sessionId = typeof group?.session_id === 'string' && group.session_id
+          ? group.session_id
+          : null;
+        const groupIdentity = sessionId ||
+          ('未识别会话 · ' + String(group?.gateway_request_id || '-'));
+        summary.append(
+          createInterceptErrorSummaryCell('Session', groupIdentity, {
+            session: true,
+            title: groupIdentity,
+          }),
+          createInterceptErrorSummaryCell('错误数', group?.total_errors ?? 0),
+          createInterceptErrorSummaryCell('最近时间', formatTimestamp(group?.latest_at)),
+          createInterceptErrorSummaryCell(
+            '最近分类 / 结果',
+            String(group?.latest_classification || '-') + ' / ' +
+              getInterceptErrorOutcomeLabel(group?.latest_outcome),
+          ),
+          createInterceptErrorSummaryCell('最近模型', group?.latest_model || '-'),
+        );
+        details.appendChild(summary);
+
+        const records = Array.isArray(group?.records) ? group.records : [];
+        const meta = document.createElement('p');
+        meta.className = 'intercept-error-records-meta';
+        meta.textContent =
+          '共 ' + String(group?.total_errors ?? records.length) +
+          ' 条，当前返回 ' + String(group?.returned_errors ?? records.length) +
+          ' 条' +
+          (Number(group?.omitted_errors || 0) > 0
+            ? '，另有 ' + String(group.omitted_errors) + ' 条未返回。'
+            : '。');
+        details.appendChild(meta);
+
+        const wrap = document.createElement('div');
+        wrap.className = 'intercept-error-records-wrap';
+        const table = document.createElement('table');
+        table.className = 'intercept-error-records-table';
+        const head = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        for (const label of [
+          '时间',
+          'Turn ID',
+          'Gateway Request',
+          'Attempt',
+          '分类',
+          'HTTP',
+          '策略 / 重试',
+          '推理Token',
+          'Attempt 动作',
+          '外层结果',
+          '返回内容',
+        ]) {
+          const cell = document.createElement('th');
+          cell.scope = 'col';
+          cell.textContent = label;
+          headRow.appendChild(cell);
+        }
+        head.appendChild(headRow);
+        const body = document.createElement('tbody');
+        for (const [recordIndex, record] of records.entries()) {
+          const row = document.createElement('tr');
+          row.dataset.interceptErrorGroupKey = groupKey;
+          row.dataset.interceptErrorRecordIndex = String(recordIndex);
+          const attemptLabel = Number.isInteger(record?.attempt_number)
+            ? '#' + String(record.attempt_number) + ' · ' + String(record?.attempt_id || '-')
+            : String(record?.attempt_id || '-');
+          const values = [
+            formatTimestamp(record?.occurred_at),
+            record?.turn_id || '-',
+            record?.gateway_request_id || '-',
+            attemptLabel,
+            record?.classification || '-',
+            formatInterceptErrorHttp(record),
+            formatInterceptErrorPolicy(record),
+            Number.isInteger(record?.reasoning_tokens)
+              ? '推理Token ' + String(record.reasoning_tokens)
+              : '-',
+            getRequestLinkFinalActionLabel(record?.attempt_final_action),
+          ];
+          for (const value of values) {
+            const cell = document.createElement('td');
+            cell.textContent = String(value);
+            row.appendChild(cell);
+          }
+          const outcomeCell = document.createElement('td');
+          outcomeCell.appendChild(createRequestLinkBadge(
+            getInterceptErrorOutcomeLabel(record?.request_outcome),
+            getInterceptErrorOutcomeTone(record?.request_outcome),
+          ));
+          row.appendChild(outcomeCell);
+          const contentCell = document.createElement('td');
+          if (record?.upstream_error_content) {
+            const trigger = document.createElement('button');
+            trigger.className = 'secondary intercept-error-content-button';
+            trigger.type = 'button';
+            trigger.dataset.interceptErrorContent = 'true';
+            trigger.textContent = '查看返回';
+            contentCell.appendChild(trigger);
+          } else {
+            contentCell.textContent = '-';
+          }
+          row.appendChild(contentCell);
+          body.appendChild(row);
+        }
+        table.append(head, body);
+        wrap.appendChild(table);
+        details.appendChild(wrap);
+        return details;
+      }
+
+      function renderInterceptErrors(payload) {
+        if (!refs.interceptErrorsMeta || !refs.interceptErrorsList) {
+          return;
+        }
+        const groups = Array.isArray(payload?.groups) ? payload.groups : [];
+        refs.interceptErrorsMeta.removeAttribute('data-tone');
+        refs.interceptErrorsList.textContent = '';
+        latestInterceptErrorGroups.clear();
+        const metaParts = [
+          '保留 ' + String(payload?.retention_days ?? 7) +
+            ' 天 / 最多 ' + String(payload?.max_records ?? 2000) + ' 条',
+          '共 ' + String(payload?.total_records ?? 0) + ' 条错误',
+          String(payload?.total_groups ?? groups.length) + ' 个会话组',
+        ];
+        if (Number(payload?.omitted_groups || 0) > 0) {
+          metaParts.push('另有 ' + String(payload.omitted_groups) + ' 个组未返回');
+        }
+        const omittedErrors = groups.reduce(
+          (total, group) => total + Math.max(0, Number(group?.omitted_errors || 0)),
+          0,
+        );
+        if (omittedErrors > 0) {
+          metaParts.push('组内另有 ' + String(omittedErrors) + ' 条未返回');
+        }
+        if (Number(payload?.pruned_records || 0) > 0) {
+          metaParts.push('本进程已淘汰 ' + String(payload.pruned_records) + ' 条');
+        }
+        if (payload?.pending_write === true) {
+          metaParts.push('最新变更正在持久化');
+        }
+        if (payload?.persistence_status === 'degraded') {
+          metaParts.push('持久化暂时异常，当前数据可能仅存在内存');
+          refs.interceptErrorsMeta.setAttribute('data-tone', 'error');
+        }
+        refs.interceptErrorsMeta.textContent = metaParts.join('；') + '。';
+
+        if (groups.length === 0) {
+          const empty = document.createElement('p');
+          empty.className = 'intercept-errors-empty';
+          empty.textContent = '最近 7 天没有拦截报错';
+          refs.interceptErrorsList.appendChild(empty);
+          return;
+        }
+        for (const group of groups) {
+          const groupKey = String(group?.group_key || '');
+          if (groupKey) {
+            latestInterceptErrorGroups.set(groupKey, group);
+          }
+          refs.interceptErrorsList.appendChild(createInterceptErrorGroup(group));
+        }
       }
 
       function appendRequestLinkDetailPair(grid, label, value, options) {
@@ -12232,6 +12888,86 @@ function buildManagementHtml() {
         return section;
       }
 
+      function formatTruncatedRequestLinkJsonText(rawText) {
+        const maxDepth = 64;
+        const maxOutputLength = rawText.length * 4 + 1024;
+        let output = '';
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        const append = (value) => {
+          if (output.length + value.length > maxOutputLength) {
+            return false;
+          }
+          output += value;
+          return true;
+        };
+        const appendLine = () => append('\\n' + '  '.repeat(depth));
+        for (let index = 0; index < rawText.length; index += 1) {
+          const character = rawText[index];
+          if (inString) {
+            if (!append(character)) {
+              return rawText;
+            }
+            if (escaped) {
+              escaped = false;
+            } else if (character === '\\\\') {
+              escaped = true;
+            } else if (character === '"') {
+              inString = false;
+            }
+            continue;
+          }
+          if (/\\s/.test(character)) {
+            continue;
+          }
+          if (character === '"') {
+            inString = true;
+            if (!append(character)) {
+              return rawText;
+            }
+            continue;
+          }
+          if (character === '{' || character === '[') {
+            if (!append(character)) {
+              return rawText;
+            }
+            depth += 1;
+            if (depth > maxDepth || !appendLine()) {
+              return rawText;
+            }
+            continue;
+          }
+          if (character === '}' || character === ']') {
+            if (depth <= 0) {
+              return rawText;
+            }
+            depth -= 1;
+            output = output.replace(/\\n[ ]*$/, '');
+            if (!appendLine() || !append(character)) {
+              return rawText;
+            }
+            continue;
+          }
+          if (character === ',') {
+            if (!append(character) || !appendLine()) {
+              return rawText;
+            }
+            continue;
+          }
+          if (character === ':') {
+            if (!append(': ')) {
+              return rawText;
+            }
+            continue;
+          }
+          if (!append(character)) {
+            return rawText;
+          }
+        }
+        return output;
+      }
+
       // 只格式化详情页的展示文本，不改写管理 API 返回的原始正文。
       function formatRequestLinkContentText(content) {
         const rawText = typeof content?.text === 'string' ? content.text : '';
@@ -12269,11 +13005,20 @@ function buildManagementHtml() {
               return eventLines;
             }
             const parsed = parseJson(payload);
-            if (!parsed.ok) {
+            const truncatedFormatted =
+              !parsed.ok &&
+              content?.truncated === true &&
+              /^[\\s]*[\\[{]/.test(payload)
+                ? formatTruncatedRequestLinkJsonText(payload)
+                : null;
+            if (!parsed.ok && (!truncatedFormatted || truncatedFormatted === payload)) {
               return eventLines;
             }
             const prefix = dataLines[0].indent + 'data: ';
-            const formattedDataLines = JSON.stringify(parsed.value, null, 2)
+            const formattedPayload = parsed.ok
+              ? JSON.stringify(parsed.value, null, 2)
+              : truncatedFormatted;
+            const formattedDataLines = formattedPayload
               .split('\\n')
               .map((part) => prefix + part);
             return [
@@ -12300,7 +13045,12 @@ function buildManagementHtml() {
           return rawText;
         }
         const parsed = parseJson(rawText);
-        return parsed.ok ? JSON.stringify(parsed.value, null, 2) : rawText;
+        if (parsed.ok) {
+          return JSON.stringify(parsed.value, null, 2);
+        }
+        return content?.truncated === true && /^[\\s]*[\\[{]/.test(rawText)
+          ? formatTruncatedRequestLinkJsonText(rawText)
+          : rawText;
       }
 
       function createRequestLinkContentSection(title, content, emptyText, scrollKey) {
@@ -12319,12 +13069,21 @@ function buildManagementHtml() {
 
         const meta = document.createElement('div');
         meta.className = 'request-link-content-meta';
+        const hasByteLengths =
+          Number.isInteger(content.byte_length) &&
+          Number.isInteger(content.captured_bytes);
         const metaParts = [
           content.content_type || '内容类型未知',
-          Number.isInteger(content.byte_length)
-            ? String(content.byte_length) + ' 字节'
-            : '大小未知',
-          content.complete ? '内容已完整接收' : '内容尚未完整结束',
+          hasByteLengths && content.truncated
+            ? '已保留 ' +
+              String(content.captured_bytes) +
+              ' / 原始 ' +
+              String(content.byte_length) +
+              ' 字节'
+            : Number.isInteger(content.byte_length)
+              ? String(content.byte_length) + ' 字节'
+              : '大小未知',
+          content.complete ? '传输已结束' : '传输尚未结束',
           '未脱敏内容',
         ];
         if (content.truncated) {
@@ -12520,6 +13279,8 @@ function buildManagementHtml() {
         refs.requestLinkDetailBody.append(
           createRequestLinkDetailSection('请求信息', [
             { label: '网关请求编号', value: entry?.gateway_request_id, span: 2, mono: true },
+            { label: 'Codex Session ID', value: entry?.session_id, span: 2, mono: true },
+            { label: 'Codex Turn ID', value: entry?.turn_id, span: 2, mono: true },
             {
               label: '请求状态',
               value: getRequestLinkStatusLabel(entry?.status),
@@ -12707,7 +13468,6 @@ function buildManagementHtml() {
           return;
         }
         const url = new URL(ui.requestLinksPath, window.location.origin);
-        url.searchParams.set('limit', String(requestLinksLimit));
         try {
           const response = await fetch(url.toString(), { cache: 'no-store' });
           const payload = await response.json();
@@ -12728,37 +13488,42 @@ function buildManagementHtml() {
         }
       }
 
-      function applyRequestLinksLimit() {
-        if (!refs.requestLinksLimitInput) {
+      async function loadInterceptErrors() {
+        if (!refs.interceptErrorsMeta || !refs.interceptErrorsList) {
           return;
         }
-        if (
-          requestLinksLimitApplyTimer &&
-          typeof window.clearTimeout === 'function'
-        ) {
-          window.clearTimeout(requestLinksLimitApplyTimer);
-          requestLinksLimitApplyTimer = null;
+        const url = new URL(ui.interceptErrorsPath, window.location.origin);
+        url.searchParams.set('group_limit', '100');
+        url.searchParams.set('per_group_limit', '50');
+        try {
+          const response = await fetch(url.toString(), { cache: 'no-store' });
+          let payload = null;
+          try {
+            payload = await response.json();
+          } catch {
+            throw new Error(
+              response.ok
+                ? '拦截报错响应不是有效 JSON'
+                : '读取拦截报错失败（HTTP ' + String(response.status) + '）',
+            );
+          }
+          if (!response.ok || payload?.ok !== true) {
+            throw new Error(
+              payload?.error?.message ||
+              '读取拦截报错失败（HTTP ' + String(response.status) + '）',
+            );
+          }
+          renderInterceptErrors(payload);
+        } catch (error) {
+          refs.interceptErrorsMeta.setAttribute('data-tone', 'error');
+          refs.interceptErrorsMeta.textContent =
+            '读取拦截报错失败：' + (error?.message || String(error));
+          refs.interceptErrorsList.textContent = '';
+          const errorMessage = document.createElement('p');
+          errorMessage.className = 'intercept-errors-empty';
+          errorMessage.textContent = '暂时无法读取拦截报错。';
+          refs.interceptErrorsList.appendChild(errorMessage);
         }
-        const nextLimit = normalizeRequestLinksLimit(
-          refs.requestLinksLimitInput.value,
-        );
-        const limitChanged = nextLimit !== requestLinksLimit;
-        requestLinksLimit = nextLimit;
-        refs.requestLinksLimitInput.value = String(requestLinksLimit);
-        storeRequestLinksLimit(requestLinksLimit);
-        if (limitChanged) {
-          void loadRequestLinks();
-        }
-      }
-
-      function scheduleRequestLinksLimitApply() {
-        if (requestLinksLimitApplyTimer && typeof window.clearTimeout === 'function') {
-          window.clearTimeout(requestLinksLimitApplyTimer);
-        }
-        requestLinksLimitApplyTimer = window.setTimeout(() => {
-          requestLinksLimitApplyTimer = null;
-          applyRequestLinksLimit();
-        }, 250);
       }
 
       function renderLogs(payload, replaceAll) {
@@ -12989,17 +13754,12 @@ function buildManagementHtml() {
         await loadReasoningBehavior();
         await loadLatestHistoricalImport();
         await loadRequestLinks();
+        await loadInterceptErrors();
         await loadLogs(true);
       }
 
       refs.form.addEventListener('submit', saveConfig);
       applyTheme(getStoredTheme());
-      if (refs.requestLinksLimitInput) {
-        requestLinksLimit = getStoredRequestLinksLimit();
-        refs.requestLinksLimitInput.value = String(requestLinksLimit);
-        refs.requestLinksLimitInput.addEventListener('input', scheduleRequestLinksLimitApply);
-        refs.requestLinksLimitInput.addEventListener('change', applyRequestLinksLimit);
-      }
       if (refs.requestLinksTables) {
         refs.requestLinksTables.addEventListener('click', (event) => {
           const trigger = event.target?.closest?.('[data-request-link-seq]');
@@ -13011,6 +13771,51 @@ function buildManagementHtml() {
             openRequestLinkDetail(seq);
           }
         });
+      }
+      if (refs.interceptErrorsList) {
+        refs.interceptErrorsList.addEventListener('click', (event) => {
+          const trigger = event.target?.closest?.('[data-intercept-error-content]');
+          if (!trigger || !refs.interceptErrorsList.contains(trigger)) {
+            return;
+          }
+          const row = trigger.closest('tr');
+          if (!row || !refs.interceptErrorsList.contains(row)) {
+            return;
+          }
+          const rawRecordIndex = row.getAttribute('data-intercept-error-record-index');
+          const groupKey = row?.getAttribute('data-intercept-error-group-key');
+          if (!groupKey || !/^\\d+$/.test(rawRecordIndex || '')) {
+            return;
+          }
+          const recordIndex = Number(rawRecordIndex);
+          if (!Number.isSafeInteger(recordIndex) || recordIndex < 0) {
+            return;
+          }
+          const group = latestInterceptErrorGroups.get(groupKey);
+          const record = Array.isArray(group?.records) ? group.records[recordIndex] : null;
+          if (record?.upstream_error_content) {
+            openInterceptErrorContent(record);
+          }
+        });
+        refs.interceptErrorsList.addEventListener('toggle', (event) => {
+          const details = event.target;
+          if (
+            !details ||
+            details.tagName !== 'DETAILS' ||
+            !details.classList.contains('intercept-error-group')
+          ) {
+            return;
+          }
+          const groupKey = details.getAttribute('data-intercept-error-group-key');
+          if (!groupKey) {
+            return;
+          }
+          if (details.open) {
+            openInterceptErrorGroupKeys.add(groupKey);
+          } else {
+            openInterceptErrorGroupKeys.delete(groupKey);
+          }
+        }, true);
       }
       if (refs.requestLinkDetailDialog) {
         refs.requestLinkDetailDialog.addEventListener('close', () => {
@@ -13192,6 +13997,7 @@ function buildManagementHtml() {
         .then(() => loadReasoningBehavior())
         .then(() => loadLatestHistoricalImport())
         .then(() => loadRequestLinks())
+        .then(() => loadInterceptErrors())
         .then(() => loadLogs(false))
         .then(() => {
           pollTimer = window.setInterval(() => {
@@ -13535,6 +14341,30 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     jsonResponse(res, 200, {
       ok: true,
       ...buildLogsSnapshot(runtime.monitor, Number.isInteger(sinceSeq) ? sinceSeq : null),
+    });
+    return true;
+  }
+
+  if (pathname === INTERCEPT_ERRORS_API_PATH) {
+    if (req.method !== "GET") {
+      res.setHeader("allow", "GET");
+      jsonResponse(res, 405, {
+        ok: false,
+        error: {
+          type: "method_not_allowed",
+          code: "intercept_errors_method_not_allowed",
+          message: "拦截报错只支持 GET。",
+        },
+      });
+      return true;
+    }
+    pruneAndPersistInterceptErrorStore(runtime);
+    jsonResponse(res, 200, {
+      ok: true,
+      ...buildInterceptErrorsSnapshot(runtime.interceptErrors, {
+        groupLimit: requestUrl.searchParams.get("group_limit"),
+        perGroupLimit: requestUrl.searchParams.get("per_group_limit"),
+      }),
     });
     return true;
   }
@@ -14327,7 +15157,15 @@ function isRequestLinkActiveEntry(entry) {
 
 function recordRequestLink(
   monitor,
-  { method, url, gatewayRequestId = null, pathname = null, startedAtMs = Date.now() },
+  {
+    method,
+    url,
+    gatewayRequestId = null,
+    sessionId = null,
+    turnId = null,
+    pathname = null,
+    startedAtMs = Date.now(),
+  },
 ) {
   const sanitizedUrl = sanitizeRequestLinkUrl(url);
   if (!sanitizedUrl) {
@@ -14338,6 +15176,8 @@ function recordRequestLink(
   const entry = {
     seq: monitor.next_request_link_seq,
     gateway_request_id: normalizeNonEmptyString(gatewayRequestId),
+    session_id: normalizeCodexTurnIdentifier(sessionId),
+    turn_id: normalizeCodexTurnIdentifier(turnId),
     at: startedAt,
     started_at: startedAt,
     updated_at: startedAt,
@@ -14411,6 +15251,8 @@ function updateRequestLinkRequestMetadata(entry, requestTracking, options = {}) 
     return;
   }
   const requestJson = requestTracking?.requestJson;
+  entry.session_id = normalizeCodexTurnIdentifier(requestTracking?.session_id) || entry.session_id;
+  entry.turn_id = normalizeCodexTurnIdentifier(requestTracking?.turn_id) || entry.turn_id;
   entry.request_kind = requestTracking?.request_kind || entry.request_kind;
   entry.model = normalizeNonEmptyString(requestJson?.model) || entry.model;
   entry.local_config_model =
@@ -14490,6 +15332,8 @@ function syncRequestLinkFromReasoningSample(monitor, sample) {
   }
 
   entry.request_kind = sample.request_kind || entry.request_kind;
+  entry.session_id = normalizeCodexTurnIdentifier(sample.session_id) || entry.session_id;
+  entry.turn_id = normalizeCodexTurnIdentifier(sample.turn_id) || entry.turn_id;
   entry.model = normalizeNonEmptyString(sample.request_model) || entry.model;
   entry.local_config_model =
     normalizeNonEmptyString(sample.local_config_model) || entry.local_config_model;
@@ -14597,6 +15441,8 @@ function buildRequestLinkSummary(entry) {
   return {
     seq: entry.seq,
     gateway_request_id: entry.gateway_request_id,
+    session_id: entry.session_id,
+    turn_id: entry.turn_id,
     at: entry.at,
     started_at: entry.started_at,
     updated_at: entry.updated_at,
@@ -14665,6 +15511,557 @@ function buildRequestLinksSnapshot(monitor, requestedLimit = null) {
     limit,
     max_limit: REQUEST_LINK_ENTRY_LIMIT,
     entries: selectedEntries.map(buildRequestLinkSummary),
+  };
+}
+
+function normalizeInterceptErrorText(value, maxLength, options = {}) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const normalized = value.trim();
+  if (!normalized || /[\u0000-\u001f\u007f-\u009f]/.test(normalized)) {
+    return null;
+  }
+  if (normalized.length > maxLength) {
+    return options.rejectOverlong ? null : normalized.slice(0, maxLength);
+  }
+  return normalized;
+}
+
+function normalizeInterceptErrorId(value) {
+  return normalizeInterceptErrorText(value, 256, { rejectOverlong: true });
+}
+
+function normalizeInterceptErrorModel(value) {
+  return normalizeInterceptErrorText(value, 256);
+}
+
+function normalizeInterceptErrorToken(value) {
+  return sanitizeRequestLinkFailureIdentifier(value);
+}
+
+function normalizeInterceptErrorHttpStatus(value) {
+  return Number.isInteger(value) && value >= 100 && value <= 599 ? value : null;
+}
+
+function normalizeInterceptErrorNonNegativeInteger(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function normalizeInterceptErrorPositiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function normalizeInterceptErrorContentPreview(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  if (
+    typeof value.text !== "string" ||
+    Buffer.byteLength(value.text, "utf8") > REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES
+  ) {
+    return null;
+  }
+  const normalized = cloneRequestLinkContentPreview(value);
+  if (!normalized || typeof normalized.text !== "string") {
+    return null;
+  }
+  return normalized;
+}
+
+function normalizeInterceptErrorIsoTime(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const timeMs = Date.parse(value);
+  return Number.isFinite(timeMs) ? new Date(timeMs).toISOString() : null;
+}
+
+function normalizeInterceptErrorOutcome(value) {
+  return value === "recovered" || value === "failed" ? value : "pending";
+}
+
+function normalizeInterceptErrorRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const attemptId = normalizeInterceptErrorId(value.attempt_id || value.record_id);
+  const gatewayRequestId = normalizeInterceptErrorId(value.gateway_request_id);
+  const occurredAt = normalizeInterceptErrorIsoTime(value.occurred_at);
+  if (!attemptId || !gatewayRequestId || !occurredAt) {
+    return null;
+  }
+  const recordId = normalizeInterceptErrorId(value.record_id) || attemptId;
+  return {
+    record_id: recordId,
+    occurred_at: occurredAt,
+    session_id: normalizeCodexTurnIdentifier(value.session_id),
+    turn_id: normalizeCodexTurnIdentifier(value.turn_id),
+    gateway_request_id: gatewayRequestId,
+    attempt_id: attemptId,
+    attempt_number: normalizeInterceptErrorPositiveInteger(value.attempt_number),
+    request_link_seq: normalizeInterceptErrorPositiveInteger(value.request_link_seq),
+    model: normalizeInterceptErrorModel(value.model),
+    request_kind: normalizeInterceptErrorToken(value.request_kind),
+    classification: normalizeInterceptErrorToken(value.classification) || "gateway_intercept",
+    matched_current_rule: Boolean(value.matched_current_rule),
+    policy_trigger: normalizeInterceptErrorToken(value.policy_trigger),
+    policy_action: normalizeInterceptErrorToken(value.policy_action),
+    retry_trigger: normalizeInterceptErrorToken(value.retry_trigger),
+    retry_delay_ms: normalizeInterceptErrorNonNegativeInteger(value.retry_delay_ms),
+    timeout_phase: normalizeInterceptErrorToken(value.timeout_phase),
+    upstream_http_status: normalizeInterceptErrorHttpStatus(value.upstream_http_status),
+    client_http_status: normalizeInterceptErrorHttpStatus(value.client_http_status),
+    attempt_final_action: normalizeInterceptErrorToken(value.attempt_final_action),
+    reasoning_tokens: normalizeRequestLinkTokenValue(value.reasoning_tokens),
+    failure_summary: sanitizeRequestLinkFailureSummary(value.failure_summary),
+    upstream_error_content: normalizeInterceptErrorContentPreview(value.upstream_error_content),
+    request_outcome: normalizeInterceptErrorOutcome(value.request_outcome),
+    request_completed_at: normalizeInterceptErrorIsoTime(value.request_completed_at),
+    request_final_action: normalizeInterceptErrorToken(value.request_final_action),
+    request_client_http_status: normalizeInterceptErrorHttpStatus(
+      value.request_client_http_status,
+    ),
+  };
+}
+
+function compareInterceptErrorRecords(left, right) {
+  const timeOrder = `${right.occurred_at || ""}`.localeCompare(`${left.occurred_at || ""}`);
+  return timeOrder || `${left.record_id || ""}`.localeCompare(`${right.record_id || ""}`);
+}
+
+function replaceInterceptErrorStoreRecords(store, records) {
+  store.records = records;
+  store.records_by_attempt_id = new Map(
+    records.map((record) => [record.attempt_id, record]),
+  );
+}
+
+function pruneInterceptErrorStore(store, nowMs = Date.now()) {
+  const cutoffMs = nowMs - INTERCEPT_ERROR_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const latestAllowedMs = nowMs + INTERCEPT_ERROR_FUTURE_SKEW_MS;
+  const sorted = store.records
+    .filter((record) => {
+      const occurredAtMs = Date.parse(record.occurred_at);
+      return (
+        Number.isFinite(occurredAtMs) &&
+        occurredAtMs >= cutoffMs &&
+        occurredAtMs <= latestAllowedMs
+      );
+    })
+    .sort(compareInterceptErrorRecords);
+  const deduplicated = [];
+  const seenAttemptIds = new Set();
+  for (const record of sorted) {
+    if (seenAttemptIds.has(record.attempt_id)) {
+      continue;
+    }
+    seenAttemptIds.add(record.attempt_id);
+    deduplicated.push(record);
+  }
+  const retained = deduplicated.slice(0, INTERCEPT_ERROR_MAX_RECORDS);
+  const removedCount = Math.max(0, store.records.length - retained.length);
+  replaceInterceptErrorStoreRecords(store, retained);
+  store.pruned_records += removedCount;
+  return removedCount;
+}
+
+function logInterceptErrorStoreWarning(runtime, phase, error) {
+  const at = new Date().toISOString();
+  const code =
+    normalizeInterceptErrorToken(error?.code) ||
+    normalizeInterceptErrorToken(error?.name) ||
+    "unknown_error";
+  runtime.interceptErrors.degraded = true;
+  runtime.interceptErrors.last_error_at = at;
+  runtime.logger(`[intercept-error-store] phase=${phase} code=${code} at=${at}`);
+}
+
+function buildInterceptErrorFilePayload(store) {
+  return {
+    schema_version: INTERCEPT_ERROR_SCHEMA_VERSION,
+    updated_at: new Date().toISOString(),
+    retention_days: INTERCEPT_ERROR_RETENTION_DAYS,
+    max_records: INTERCEPT_ERROR_MAX_RECORDS,
+    records: store.records.map((record) => ({
+      ...record,
+      failure_summary: record.failure_summary ? { ...record.failure_summary } : null,
+      upstream_error_content: cloneRequestLinkContentPreview(record.upstream_error_content),
+    })),
+  };
+}
+
+async function publishInterceptErrorStoreSnapshot(runtime, generation) {
+  const store = runtime.interceptErrors;
+  const tempPath = `${runtime.paths.interceptErrorsPath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
+  try {
+    const testDelayText = `${process.env.CODEX_RETRY_GATEWAY_TEST_INTERCEPT_WRITE_DELAY_MS || ""}`;
+    const testDelayMs = /^\d+$/.test(testDelayText) ? Number(testDelayText) : 0;
+    if (
+      Number.isSafeInteger(testDelayMs) &&
+      testDelayMs > 0 &&
+      testDelayMs <= INTERCEPT_ERROR_TEST_MAX_WRITE_DELAY_MS
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, testDelayMs));
+    }
+    await mkdir(runtime.paths.stateRoot, { recursive: true });
+    const payload = buildInterceptErrorFilePayload(store);
+    await writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    await rename(tempPath, runtime.paths.interceptErrorsPath);
+    store.persisted_generation = Math.max(store.persisted_generation, generation);
+    store.last_persisted_at = payload.updated_at;
+    store.degraded = false;
+  } finally {
+    try {
+      await rm(tempPath, { force: true });
+    } catch {
+      // 临时文件清理失败不能改变代理或后续持久化语义。
+    }
+  }
+}
+
+function scheduleInterceptErrorStorePersist(runtime) {
+  const store = runtime.interceptErrors;
+  store.write_requested = true;
+  if (store.write_scheduled) {
+    return;
+  }
+  store.write_scheduled = true;
+  store.write_queue = store.write_queue
+    .catch(() => {})
+    .then(async () => {
+      while (store.write_requested) {
+        store.write_requested = false;
+        const generation = store.generation;
+        try {
+          await publishInterceptErrorStoreSnapshot(runtime, generation);
+        } catch (error) {
+          logInterceptErrorStoreWarning(runtime, "write", error);
+          return;
+        }
+        if (store.generation > generation) {
+          store.write_requested = true;
+        }
+      }
+    })
+    .finally(() => {
+      store.write_scheduled = false;
+      if (store.write_requested) {
+        scheduleInterceptErrorStorePersist(runtime);
+      }
+    });
+}
+
+function pruneAndPersistInterceptErrorStore(runtime, nowMs = Date.now()) {
+  const removedCount = pruneInterceptErrorStore(runtime.interceptErrors, nowMs);
+  if (removedCount <= 0) {
+    return 0;
+  }
+  runtime.interceptErrors.generation += 1;
+  scheduleInterceptErrorStorePersist(runtime);
+  return removedCount;
+}
+
+async function readBoundedInterceptErrorStoreSnapshot(snapshotPath) {
+  const fileHandle = await open(snapshotPath, "r");
+  try {
+    const fileStats = await fileHandle.stat();
+    if (!fileStats.isFile()) {
+      const fileTypeError = new Error("intercept error snapshot is not a regular file");
+      fileTypeError.code = "not_regular_file";
+      throw fileTypeError;
+    }
+    if (fileStats.size > INTERCEPT_ERROR_MAX_FILE_BYTES) {
+      const fileSizeError = new Error("intercept error snapshot exceeds the read limit");
+      fileSizeError.code = "file_too_large";
+      throw fileSizeError;
+    }
+
+    // 同一文件句柄最多读取上限加一字节，避免路径替换绕过启动载入上限。
+    const buffer = Buffer.allocUnsafe(INTERCEPT_ERROR_MAX_FILE_BYTES + 1);
+    let totalBytesRead = 0;
+    while (totalBytesRead < buffer.length) {
+      const { bytesRead } = await fileHandle.read(
+        buffer,
+        totalBytesRead,
+        buffer.length - totalBytesRead,
+        totalBytesRead,
+      );
+      if (bytesRead === 0) {
+        break;
+      }
+      totalBytesRead += bytesRead;
+    }
+    if (totalBytesRead > INTERCEPT_ERROR_MAX_FILE_BYTES) {
+      const fileSizeError = new Error("intercept error snapshot exceeds the read limit");
+      fileSizeError.code = "file_too_large";
+      throw fileSizeError;
+    }
+    return buffer.subarray(0, totalBytesRead).toString("utf8");
+  } finally {
+    await fileHandle.close();
+  }
+}
+
+async function loadInterceptErrorStore(runtime) {
+  const store = runtime.interceptErrors;
+  let rawText;
+  try {
+    rawText = await readBoundedInterceptErrorStoreSnapshot(runtime.paths.interceptErrorsPath);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return;
+    }
+    logInterceptErrorStoreWarning(runtime, "read", error);
+    return;
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawText);
+  } catch (error) {
+    logInterceptErrorStoreWarning(runtime, "decode", error);
+    return;
+  }
+  if (
+    payload?.schema_version !== INTERCEPT_ERROR_SCHEMA_VERSION ||
+    !Array.isArray(payload?.records)
+  ) {
+    const schemaError = new Error("unsupported intercept error schema");
+    schemaError.code = "unsupported_schema";
+    logInterceptErrorStoreWarning(runtime, "schema", schemaError);
+    return;
+  }
+  if (payload.records.length > INTERCEPT_ERROR_MAX_LOADED_RECORDS) {
+    const recordLimitError = new Error("intercept error snapshot has too many records");
+    recordLimitError.code = "record_limit_exceeded";
+    logInterceptErrorStoreWarning(runtime, "schema", recordLimitError);
+    return;
+  }
+
+  const normalizedRecords = payload.records
+    .map(normalizeInterceptErrorRecord)
+    .filter(Boolean);
+  store.pruned_records += payload.records.length - normalizedRecords.length;
+  replaceInterceptErrorStoreRecords(store, normalizedRecords);
+  const removedCount = pruneInterceptErrorStore(store);
+  store.last_persisted_at = normalizeInterceptErrorIsoTime(payload.updated_at);
+  store.degraded = false;
+  if (removedCount > 0 || normalizedRecords.length !== payload.records.length) {
+    store.generation += 1;
+    scheduleInterceptErrorStorePersist(runtime);
+  }
+}
+
+function classifyInterceptErrorSample(sample) {
+  return (
+    normalizeInterceptErrorToken(sample?.policy_trigger) ||
+    normalizeInterceptErrorToken(sample?.timeout_phase) ||
+    normalizeInterceptErrorToken(sample?.failure_summary?.code) ||
+    (sample?.matched_current_rule ? "reasoning_tokens" : null) ||
+    "gateway_intercept"
+  );
+}
+
+function resolveInterceptErrorRequestOutcome(sample) {
+  if (isRequestLinkIntermediateAction(sample?.final_action)) {
+    return "pending";
+  }
+  const clientSucceeded =
+    Number.isInteger(sample?.client_http_status) &&
+    sample.client_http_status >= 200 &&
+    sample.client_http_status < 400;
+  return clientSucceeded && !isRequestLinkFailureAction(sample?.final_action)
+    ? "recovered"
+    : "failed";
+}
+
+function buildInterceptErrorRecord(runtime, sample) {
+  if (
+    !Number.isFinite(sample?.upstream_fetch_started_at_ms) ||
+    sample?.blocked_by_gateway !== true
+  ) {
+    return null;
+  }
+  const attemptId = normalizeInterceptErrorId(sample.attempt_id);
+  const gatewayRequestId = normalizeInterceptErrorId(sample.gateway_request_id);
+  if (!attemptId || !gatewayRequestId) {
+    return null;
+  }
+  const requestLink = runtime.monitor.request_link_entries_by_gateway_request_id.get(
+    gatewayRequestId,
+  );
+  const requestOutcome = resolveInterceptErrorRequestOutcome(sample);
+  const occurredAt =
+    normalizeInterceptErrorIsoTime(sample.request_finished_at) ||
+    normalizeInterceptErrorIsoTime(sample.ts) ||
+    new Date().toISOString();
+  return normalizeInterceptErrorRecord({
+    record_id: attemptId,
+    occurred_at: occurredAt,
+    session_id: sample.session_id,
+    turn_id: sample.turn_id,
+    gateway_request_id: gatewayRequestId,
+    attempt_id: attemptId,
+    attempt_number: Number.isInteger(sample.internal_retry_attempt_index)
+      ? sample.internal_retry_attempt_index + 1
+      : null,
+    request_link_seq: requestLink?.seq,
+    model:
+      sample.request_model ||
+      sample.final_response_model ||
+      sample.stream_model ||
+      sample.upstream_model ||
+      sample.local_config_model,
+    request_kind: sample.request_kind,
+    classification: classifyInterceptErrorSample(sample),
+    matched_current_rule: sample.matched_current_rule,
+    policy_trigger: sample.policy_trigger,
+    policy_action: sample.policy_action,
+    retry_trigger: sample.retry_trigger,
+    retry_delay_ms: sample.retry_delay_ms,
+    timeout_phase: sample.timeout_phase,
+    upstream_http_status: sample.upstream_http_status,
+    client_http_status: sample.client_http_status,
+    attempt_final_action: sample.final_action,
+    reasoning_tokens: sample.reasoning_tokens,
+    failure_summary: sample.failure_summary,
+    upstream_error_content: sample.upstream_error_content,
+    request_outcome: requestOutcome,
+    request_completed_at: requestOutcome === "pending" ? null : occurredAt,
+    request_final_action: requestOutcome === "pending" ? null : sample.final_action,
+    request_client_http_status:
+      requestOutcome === "pending" ? null : sample.client_http_status,
+  });
+}
+
+function recordInterceptErrorSample(runtime, sample) {
+  const store = runtime?.interceptErrors;
+  if (!store) {
+    return;
+  }
+  try {
+    let changed = false;
+    const record = buildInterceptErrorRecord(runtime, sample);
+    if (record) {
+      const existing = store.records_by_attempt_id.get(record.attempt_id);
+      if (existing) {
+        Object.assign(existing, record);
+      } else {
+        store.records.push(record);
+      }
+      changed = true;
+    }
+
+    const gatewayRequestId = normalizeInterceptErrorId(sample?.gateway_request_id);
+    const requestOutcome = resolveInterceptErrorRequestOutcome(sample);
+    if (gatewayRequestId && requestOutcome !== "pending") {
+      const requestCompletedAt =
+        normalizeInterceptErrorIsoTime(sample.request_finished_at) || new Date().toISOString();
+      for (const existing of store.records) {
+        if (existing.gateway_request_id !== gatewayRequestId) {
+          continue;
+        }
+        existing.request_outcome = requestOutcome;
+        existing.request_completed_at = requestCompletedAt;
+        existing.request_final_action = normalizeInterceptErrorToken(sample.final_action);
+        existing.request_client_http_status = normalizeInterceptErrorHttpStatus(
+          sample.client_http_status,
+        );
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return;
+    }
+    pruneInterceptErrorStore(store);
+    store.generation += 1;
+    scheduleInterceptErrorStorePersist(runtime);
+  } catch (error) {
+    logInterceptErrorStoreWarning(runtime, "record", error);
+  }
+}
+
+function normalizeInterceptErrorQueryLimit(value, fallback, maximum) {
+  const normalized = `${value ?? ""}`.trim();
+  if (!/^\d+$/.test(normalized)) {
+    return fallback;
+  }
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed)) {
+    return fallback;
+  }
+  return Math.min(maximum, Math.max(1, parsed));
+}
+
+function buildInterceptErrorsSnapshot(store, options = {}) {
+  const groupLimit = normalizeInterceptErrorQueryLimit(
+    options.groupLimit,
+    INTERCEPT_ERROR_DEFAULT_GROUP_LIMIT,
+    INTERCEPT_ERROR_MAX_GROUP_LIMIT,
+  );
+  const perGroupLimit = normalizeInterceptErrorQueryLimit(
+    options.perGroupLimit,
+    INTERCEPT_ERROR_DEFAULT_PER_GROUP_LIMIT,
+    INTERCEPT_ERROR_MAX_PER_GROUP_LIMIT,
+  );
+  const groupedRecords = new Map();
+  for (const record of store.records) {
+    const groupKey = record.session_id
+      ? `session:${record.session_id}`
+      : `gateway_request:${record.gateway_request_id}`;
+    const records = groupedRecords.get(groupKey) || [];
+    records.push(record);
+    groupedRecords.set(groupKey, records);
+  }
+  const allGroups = [...groupedRecords.entries()]
+    .map(([groupKey, records]) => {
+      const sortedRecords = records.slice().sort(compareInterceptErrorRecords);
+      const latest = sortedRecords[0];
+      const returnedRecords = sortedRecords.slice(0, perGroupLimit).map((record) => ({
+        ...record,
+        failure_summary: record.failure_summary ? { ...record.failure_summary } : null,
+        upstream_error_content: cloneRequestLinkContentPreview(record.upstream_error_content),
+      }));
+      return {
+        group_key: groupKey,
+        session_id: latest.session_id,
+        gateway_request_id: latest.session_id ? null : latest.gateway_request_id,
+        total_errors: sortedRecords.length,
+        returned_errors: returnedRecords.length,
+        omitted_errors: Math.max(0, sortedRecords.length - returnedRecords.length),
+        latest_at: latest.occurred_at,
+        latest_classification: latest.classification,
+        latest_outcome: latest.request_outcome,
+        latest_model: latest.model,
+        latest_upstream_http_status: latest.upstream_http_status,
+        latest_client_http_status: latest.client_http_status,
+        records: returnedRecords,
+      };
+    })
+    .sort((left, right) => {
+      const timeOrder = `${right.latest_at || ""}`.localeCompare(`${left.latest_at || ""}`);
+      return timeOrder || left.group_key.localeCompare(right.group_key);
+    });
+  const groups = allGroups.slice(0, groupLimit);
+  return {
+    schema_version: INTERCEPT_ERROR_SCHEMA_VERSION,
+    retention_days: INTERCEPT_ERROR_RETENTION_DAYS,
+    max_records: INTERCEPT_ERROR_MAX_RECORDS,
+    total_records: store.records.length,
+    pruned_records: store.pruned_records,
+    group_limit: groupLimit,
+    max_group_limit: INTERCEPT_ERROR_MAX_GROUP_LIMIT,
+    per_group_limit: perGroupLimit,
+    max_per_group_limit: INTERCEPT_ERROR_MAX_PER_GROUP_LIMIT,
+    total_groups: allGroups.length,
+    returned_groups: groups.length,
+    omitted_groups: Math.max(0, allGroups.length - groups.length),
+    persistence_status: store.degraded ? "degraded" : "ready",
+    pending_write: store.persisted_generation < store.generation,
+    last_persisted_at: store.last_persisted_at,
+    last_error_at: store.last_error_at,
+    groups,
   };
 }
 
@@ -15225,6 +16622,10 @@ async function handleNonStreaming({
         policyRetry: true,
         upstreamPolicy,
         errorPayload: parsed,
+        upstream_error_content: buildInterceptErrorContentPreview(
+          bodyBuffer,
+          upstreamResponse.headers.get("content-type"),
+        ),
         retryDelayMs: retryDelay.retryDelayMs,
         retryRemaining: retryState.remaining,
       };
@@ -15252,6 +16653,10 @@ async function handleNonStreaming({
         matchedCurrentRule: false,
         blockedByGateway: true,
         failureSummary: buildFailureSummary(null, parsed),
+        upstreamErrorContent: buildInterceptErrorContentPreview(
+          bodyBuffer,
+          upstreamResponse.headers.get("content-type"),
+        ),
       });
       return { handled: true };
     }
@@ -15465,6 +16870,7 @@ async function handleStreaming({
       matchedCurrentRule: Boolean(options.matchedCurrentRule),
       blockedByGateway: Boolean(options.blockedByGateway),
       failureSummary: options.failureSummary || null,
+      upstreamErrorContent: options.upstreamErrorContent || null,
     });
   };
 
@@ -15613,6 +17019,10 @@ async function handleStreaming({
         policyRetry: true,
         upstreamPolicy,
         errorPayload,
+        upstream_error_content: buildInterceptErrorStreamContentPreview(
+          bufferedChunks,
+          upstreamResponse.headers.get("content-type"),
+        ),
         retryDelayMs: retryDelay.retryDelayMs,
         retryRemaining: retryState.remaining,
         streamKind: "stream",
@@ -15635,6 +17045,10 @@ async function handleStreaming({
         matchedCurrentRule: false,
         blockedByGateway: true,
         failureSummary: buildFailureSummary(null, errorPayload),
+        upstreamErrorContent: buildInterceptErrorStreamContentPreview(
+          bufferedChunks,
+          upstreamResponse.headers.get("content-type"),
+        ),
       });
       return { handled: true };
     }
@@ -16215,6 +17629,7 @@ async function proxyRequest(runtime, req, res) {
   requestTracking.request_started_at_ms = Date.now();
   requestTracking.localConfigModel = null;
   requestTracking.request_kind = detectRequestKind(req.headers, null);
+  Object.assign(requestTracking, extractCodexTurnIdentifiers(req.headers, null));
   requestTracking.intercept_exempt_reason = null;
   req.__codexRetryGatewayRequestTracking = requestTracking;
   const upstreamUrl = buildUpstreamUrl(config.upstream_base_url, incomingUrl);
@@ -16222,6 +17637,8 @@ async function proxyRequest(runtime, req, res) {
     method: req.method,
     url: upstreamUrl,
     gatewayRequestId: requestTracking.gateway_request_id,
+    sessionId: requestTracking.session_id,
+    turnId: requestTracking.turn_id,
     pathname,
     startedAtMs: requestTracking.request_started_at_ms,
   });
@@ -16279,6 +17696,7 @@ async function proxyRequest(runtime, req, res) {
     : null;
   requestTracking.requestJson = requestJson;
   requestTracking.request_kind = detectRequestKind(req.headers, requestJson);
+  Object.assign(requestTracking, extractCodexTurnIdentifiers(req.headers, requestJson));
   requestTracking.intercept_exempt_reason = null;
   requestTracking.request_summary = buildRequestSummary(requestBody, req.headers);
   requestTracking.request_payload_excerpt = buildRequestPayloadExcerpt(requestBody);
@@ -16367,6 +17785,7 @@ async function proxyRequest(runtime, req, res) {
       matchedCurrentRule: pendingRetry.matchedCurrentRule,
       blockedByGateway: true,
       failureSummary: pendingRetry.failureSummary,
+      upstreamErrorContent: pendingRetry.upstream_error_content,
       requestFinishedAtMs: pendingRetry.requestFinishedAtMs,
       latestLogSeq: pendingRetry.latestLogSeq,
     });
@@ -16739,6 +18158,7 @@ async function proxyRequest(runtime, req, res) {
           modelInsightsAlreadyFinalized: false,
           upstreamPolicy: handlerResult.upstreamPolicy,
           errorPayload: handlerResult.errorPayload,
+          upstream_error_content: handlerResult.upstream_error_content,
           retryRemaining: handlerResult.retryRemaining,
           streamKind: handlerResult.streamKind || "non-stream",
           latencyGuard,
@@ -17017,12 +18437,14 @@ async function main() {
     monitor,
     reasoningBehavior: createReasoningBehaviorState(),
     historicalImports: createHistoricalImportState(),
+    interceptErrors: createInterceptErrorStore(),
     probeMonitor,
     paths: buildRuntimePaths(configPath, args.log || null),
     localConfigModelCache: null,
     server: null,
     probeTimer: null,
   };
+  await loadInterceptErrorStore(runtime);
 
   const server = http.createServer(async (req, res) => {
     try {

@@ -43,6 +43,7 @@ if (Test-ProcessAlive -ProcessId $gatewayPid) {
   if ($null -eq $gatewayConfig -or -not (Test-GatewayProcessIdentity -ProcessId $gatewayPid -GatewayConfig $gatewayConfig)) {
     throw "Gateway PID could not be verified and was not stopped: $gatewayPid"
   }
+  Wait-GatewayInterceptErrorWrites -GatewayConfig $gatewayConfig
   Stop-Process -Id $gatewayPid -Force
 }
 
