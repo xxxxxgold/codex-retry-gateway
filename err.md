@@ -5,22 +5,242 @@
 - 早期排错记录里出现的 `guard_retry_attempts=3` 是历史默认；当前项目默认以 `gateway.mjs`、`config.example.json`、`README.md` 和 `build.md` 为准，默认值已经调整为 `5`。
 - `stream_action=continuation_recovery` 只让 `reasoning_tokens` 主规则命中的 Responses 流式请求进入安全续写；`final_answer_only_high_xhigh` 实验规则即使选择该动作，也只共用 `guard_retry_attempts` 做普通内部重试/最终拦截。
 
-## 2026-08-10 根入口 start.cmd 无法回退到 Windows PowerShell
+## 2026-08-15 Provider 热更新、Responses 终态与 credential 脱敏必须共享 attempt snapshot
 
 ### 现象
 
-- 机器只有 Windows PowerShell 5.1、没有 `pwsh.exe` 时，根目录 `start.cmd` 报 `PowerShell executable not found`，不会执行 `start.ps1`。
+- affinity discovery 已在旧 runtime 排队时替换 credential/base URL/state scope，旧 waiter 被 `runtime_replaced` 唤醒后仍携带旧 candidate identity；新 runtime 因严格 identity 不匹配返回 `503 provider_pool_no_eligible_candidate`。
+- HTTP 200 SSE 的 `response.failed`、`response.incomplete` 或截断 EOF 虽然不会建立 affinity binding，但 health recorder 收到 `payload:null` 后仍按 2xx 记为 `success`，可能错误关闭 half-open 或推进 recovery。
+- 恶意或误配置上游可在响应正文、header、跨 chunk SSE 和策略错误 message 中回显本次 Bearer key；若只依赖日志/header 字段脱敏，客户端、request-link、拦截错误、analytics 和日志仍可能保存 provider credential。
+- 使用普通 `TransformStream.flush()` 保留跨 chunk 尾部时，源流异常不会调用 flush，安全尾字节会丢失并改变 delivery-committed 判断。改成固定保留 `credential.length - 1` 字节后，短 SSE 事件的结束分隔符又可能一直等到 EOF；上游保持连接时，gateway 连响应头和首 progress 都无法提交。
+- 固定 marker `[REDACTED_PROVIDER_CREDENTIAL]` 本身可能包含合法短 key（例如 `CREDENTIAL`）；clean/error EOF 若原样 flush 尚未匹配完整的 key 前缀，也会泄漏可验证的 credential 片段。即使 marker 本身不含 key，原文尾部与 marker 开头也可能重新拼出完整 key。正文替换后继续透传旧 `ETag`、digest、validator 或 range metadata，还会对客户端声明已经失效的表示属性；仅删除 range metadata 却继续返回 `206 Partial Content` 同样会留下不完整协议语义。
+- Pool 若保留客户端 Cookie 或上游 Set-Cookie，会把 A 的 session 带给 B；把共享 header helper 改成无条件过滤又会破坏 legacy 透传。`127.*` hostname 也不能仅凭字符串前缀当作 loopback，否则 DNS 名可能把 HTTP credential 发往远端。
+- Windows 密集串行 E2E 中，端口探针 `listen(0)` 成功并关闭后，gateway 子进程重新绑定同一端口仍可能因 `TIME_WAIT` 竞态得到 `listen EACCES/EADDRINUSE`；这发生在任何 affinity 请求之前，不能误判为业务回归。
 
 ### 根因与处理
 
-- `where powershell.exe` 位于括号块内，而后续判断使用 `%ERRORLEVEL%`；批处理解析阶段会提前展开该变量，读到前一次 `where pwsh.exe` 的失败码。
-- 将两处判断改为运行期求值的 `if not errorlevel 1`，保留优先使用 `pwsh.exe`、再回退 `powershell.exe` 的原有顺序和默认端口 `4610`。
+- discovery context 记录候选所属 runtime 与已明确拒绝的 state-scope key。runtime 变化后从当前 snapshot 重新生成冻结顺序，并只过滤已收到 configured code + `param=previous_response_id` 的相同状态域；credential/runtime identity 不进入状态域 key，weighted discovery 仍只使用 fairness credit 副本。
+- health recorder 接受可选的显式 `successfulResponse`。Responses SSE 只有 `response.completed`、无 failed/incomplete、无截断、clean EOF 且客户端未 abort 时传 `true`；显式 `false` 只阻止 success/recovery，仍允许结构化 auth/model/capacity/429/5xx 按原 scope 记失败。Chat streaming 保留既有推导合同。
+- Pool fetch 返回后、任何 parser/policy/health/request-link/client write 前，按 composite lease 中所选 account 的不可变 credential 对 status/header/body 做精确字节替换，并删除陈旧长度、digest、validator 与 range metadata。`206 Partial Content` 在可能改写正文后无法继续保证 range 语义，因此先等待未消费 body cancel 收口，再返回稳定 `502 provider_pool_partial_content_unsupported`；不改成 `200`，也不隐式切换候选。credential 持久化明文只保存在受保护 raw `config.json`，运行时仅在进程私有 config/snapshot/lease 与单次 write-only 更新输入中使用；legacy response 不包装。
+- 流式 redactor 使用自管 `ReadableStream` 传播 cancel/异常，并用 KMP 前缀状态只保留“仍可能在下一 chunk 组成完整 credential”的最长后缀。普通非匹配 SSE 字节立即输出；每个 attempt 选择不包含完整 key 或其首字节的 marker，clean/error EOF 的非空未完成前缀直接替换为该 marker，异常路径随后继续传播原错误；完整跨 chunk key 先按左到右非重叠规则替换，再删除替换边界新合成的完整 key。
+- Cookie/Set-Cookie 过滤只在已取得 Pool lease 的四条响应路径启用，legacy 正向保留。HTTP base URL 与 listen/Origin 的 loopback 判断只接受字面 `127.0.0.0/8` IPv4、`::1` 和规范 localhost，不接受 `127.attacker.example` 或 `127.0.0.1.nip.io`。
+- Responses affinity 隔离测试只在子进程输出明确的 `listen EACCES/EADDRINUSE` 时回收该子进程、重新选择动态非 `4610` 端口，最多尝试 5 次；配置、运行时或健康错误不进入重试，避免用宽泛重试隐藏真实故障。
 
 ### 防回归与验证
 
-- `node .\test\test-root-entrypoints.mjs` 先在旧脚本上稳定 RED，修复后在动态隔离端口通过；用仅包含系统目录的 `PATH` 专门覆盖 Windows PowerShell 回退，并继续覆盖 `start.cmd -> start.ps1 -> health/上游透传 -> stop.ps1 -> 配置恢复`。
-- `node .\scripts\test-launch-ui.mjs`、`node .\scripts\test-install-restore.mjs`、`node .\scripts\test-launch-ui-unix.mjs`、`node .\test\test-request-links.mjs`、`node .\test\test-upstream-error-policy.mjs`、`node .\test\test-pre-dispatch-client-disconnect.mjs` 均在动态端口通过。
-- 完整 `node .\scripts\test-gateway-e2e.mjs` 仍在既有模型目录覆盖夹具处收到 404（`test/test-gateway-e2e.mjs:4441`），未归因于本次脚本/测试归位改动；未访问、重启或替换 `127.0.0.1:4610`。
+- `node .\test\test-responses-provider-affinity.mjs`
+- `node .\test\test-provider-pool-model-routing.mjs`
+- `node .\test\test-provider-pool-config-security.mjs`
+- `node .\test\test-provider-pool-health-gateway.mjs`
+- `node .\test\test-responses-provider-affinity.mjs`
+- `node --check .\gateway.mjs`
+- 测试覆盖 discovery waiter 热替换、inspect/bypass failed/incomplete health、短事件首 progress、marker/key 碰撞、短 ASCII key 的全部字节切分位置、逐字节与重复 credential、clean/error EOF 前缀、marker 边界重新合成、自重叠 key、陈旧 representation header、204/null body、Pool 206 fail-closed、普通/SSE/bypass/policy Cookie 边界和 legacy 正向保留；全部使用临时 raw config/state、假上游和动态非 `4610` 端口，不访问、停止或替换真实 gateway。
+
+## 2026-08-15 PowerShell 复用迁移不能截断深层 raw config
+
+### 现象
+
+- `launch-ui.ps1` 把既有安装迁移到另一动态端口时，raw `config.json` 中 21 层以上、gateway 允许保留的 top-level future field 被写成 `System.Collections.Specialized.OrderedDictionary` 字符串，末端 sentinel 丢失。
+- 浅层 provider pool、credential 和普通 future field 测试均可通过，因此只检查一两层未知字段无法发现该损坏。
+
+### 根因与处理
+
+- 复用路径用 `ConvertTo-Json -Depth 20 | ConvertFrom-Json` 克隆 raw config；canonical 比较、临时 runtime config 和公共 `Write-JsonFile` 也使用深度 20。端口变化触发写盘后，截断对象成为正式配置。
+- raw config clone、canonical compare、临时 runtime snapshot 和 JSON 写回统一使用 PowerShell 支持的 `-Depth 100`。state payload 仍是已知浅层 schema，不扩大其合同。
+- `test-launch-ui.mjs` 在成功复用迁移前写入 24 层 `future_top_level.next...sentinel`，迁移后要求完整嵌套严格相等、新端口落盘且隔离 gateway 健康。
+
+### 防回归与验证
+
+- `node .\test\test-launch-ui.mjs`
+- `powershell -NoProfile -Command "$errors = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path '.\scripts\common.ps1'), [ref]$null, [ref]$errors) | Out-Null; if ($errors.Count) { $errors | ForEach-Object ToString; exit 1 }"`
+- 测试使用临时 Codex config/state、假上游和两个动态非 `4610` 端口，不访问、停止或替换真实 gateway。
+
+## 2026-08-15 Provider 调度、结构化快切与 SSE cleanup 必须共享真实提交边界
+
+### 现象
+
+- 25% recovery 的低权重 provider 被钳制成完整整数权重；失败 health reservation 会提前消费 SWRR credit；同 priority provider 固定先吃满数组首项；weighted affinity discovery 忽略 recovery factor 后，首候选会与下一次普通调度不一致。
+- `max_entries=1` 时一次 `bindMany(old,new)` 可静默留下 2 条无 in-use binding；已有 new response ID 冲突时，逐 ID discovery commit 还会先写入 old ID，留下半提交 binding。省略 `state_scope_id` 的同 provider 账号又默认共享 provider namespace。
+- provider 级 429 cooldown 的 half-open probe 再次收到同 provider/account 的 429 时，claim matcher 只接受 account scope，导致探针失败后仍停在 `HALF_OPEN`，没有立即重新进入 `COOLING`。
+- HTTP 401、结构化 auth/model/capacity 和 HTTP 200 SSE `response.failed` 不会在零输出时直接切备用 provider；流中 `TypeError("terminated")` 被吞掉。bypass source read error 与 credential redaction error 传播前没有等待底层 cancel cleanup，可能在 physical connection 仍占用时提前释放 lease。
+
+### 根因与处理
+
+- 调度器把 effective weight 整数化，并在 composite reservation 前直接写真实 fairness state；priority 模式缺少 provider normalized load/稳定游标；discovery 没有复用健康、容量和 recovery-adjusted effective weight 候选。
+- affinity 多 ID commit 没有在 mutation 前统一预检 identity conflict 与 unique targets 容量；API/UI 的账号缺省 scope 误用了 provider namespace。
+- cooldown claim 的 provider scope 失败匹配漏掉同 provider runtime identity 的 account 级 429 目标。
+- provider switch 只识别少量 HTTP status，SSE 在仍可撤回时已经提交客户端 headers；reader 异常分支提前返回，credential redaction 层又会截断 cancel 传播，导致底层 cancel promise 未形成 lease cleanup 屏障。
+- 恢复权重改用 fixed-point SWRR proposal，只有成功 reservation 才 commit；priority 同 tier 使用 normalized least-load 与成功 grant 游标；weighted discovery 复用真实 dispatch candidates，并在 runtime credit 副本上 without replacement，不改写 fairness state。
+- affinity discovery 使用 `bindManyAtomic()` 先完整预检所有 response ID，再在同一个同步 mutation 中写入 old/new ID；冲突或超容量整体 no-op。账号缺省 scope 使用 account ID。
+- provider-scope cooldown claim 接受同 provider runtime identity 的 429 probe failure，使失败探针立即回到 `COOLING`。
+- 无状态请求在 delivery 前统一识别结构化 HTTP/SSE/terminated 并使用独立 provider-switch budget；delivery 后只记 future health。所有主动 cancel 和 source read error 路径都等待底层 `reader.cancel()` 完成或最多 1000ms 的有界 cleanup 点后才释放 composite lease。
+
+### 防回归与验证
+
+- `node .\test\test-provider-pool-scheduler.mjs`
+- `node .\test\test-provider-pool-health.mjs`
+- `node .\test\test-provider-pool-affinity-runtime.mjs`
+- `node .\test\test-provider-pool-config-security.mjs`
+- `node .\test\test-provider-pool-model-routing.mjs`
+- `node .\test\test-provider-pool-leases-lifecycle.mjs`
+- `node .\test\test-responses-provider-affinity.mjs`
+- `node .\test\test-provider-pool-management-ui.mjs`
+- 所有 gateway/UI fixture 使用临时 raw config/state、假上游和动态非 `4610` 端口；不得用真实 `127.0.0.1:4610` 验证该链路。
+
+## 2026-08-15 移动端固定主题按钮不得遮挡供应商池控件
+
+### 现象
+
+- `375x812` 视口下，左下角主题按钮覆盖“启用 Responses Affinity”整行。把该行滚到视口底部后，按钮与行的实测交叠面积为 `2698px²`。
+- 原有移动端回归只检查页面横向溢出和供应商池左右边界，无法发现固定浮层与文档流控件的碰撞。
+
+### 根因与处理
+
+- 桌面主题按钮使用 `position: fixed`、左下偏移和较高 `z-index`；`720px` 以下的 media rule 只缩小尺寸和偏移，没有取消 fixed 定位。
+- 移动端将主题按钮改为文档流内的 `position: static`，使用 `width: fit-content` 和水平居中 margin；桌面固定按钮保持不变。
+- UI 回归把 Affinity 开关整行滚到 `375x812` 视口底部，要求目标行完整可见、主题按钮有有效布局矩形且交叠面积为 0。按钮滚到页面底部后还要保持可见并可完成 light/dark 切换。
+
+### 防回归与验证
+
+- `node .\test\test-provider-pool-management-ui.mjs`
+- `node --check .\gateway.mjs`
+- 测试和可见浏览器验收均使用临时 config/state、假上游和动态非 `4610` 端口，不访问、停止或替换真实 gateway。
+
+## 2026-08-15 admission 队列必须封顶，public config 不能被安装器直接落盘
+
+### 现象
+
+- 旧合同允许无限 admission waiter，连接和轻量 request-link 仍可无界增长；当前产品合同要求默认最多 100 个 waiter，并允许在 `1..100` 内调低。
+- 磁盘 `config.json` 缺失但 gateway 仍健康时，安装/启动脚本曾把 `/api/status` 返回的 public config 直接写回磁盘。provider-pool 启用后，这会丢失 raw credential，并把 loader 不接受的 `credential_configured/credential_preview` metadata 写入配置。
+
+### 根因与处理
+
+- “已接纳 waiter 没有 gateway timeout”不等于队列容量无限。现在达到配置上限后的第一个溢出请求在完整 body 读取、attempt 创建和 upstream fetch 前返回 `503 gateway_queue_full`；客户端断开、OS/代理中断和 shutdown 仍可终止已接纳 waiter。
+- raw config 与 public projection 是不同合同。raw 文件存在时，安装器以完整 raw clone 为底，只覆盖自己负责的字段，保留 schema/revision、provider pool、credential 和未来字段。
+- raw 文件缺失时，只在 PID、health、status、listen/upstream 和规范路径身份全部匹配后，通过 live config API 提交最新 `expected_revision`、完整 public pool 和每账号 `credential_ops: keep`。成功后重新读取磁盘 raw config 并验证 revision 精确 `+1`；任何冲突、非 2xx、身份不符或重读失败都 fail closed，public projection 绝不用于 stop/rollback 临时配置。
+
+### 防回归与验证
+
+- `node .\test\test-request-concurrency-queue.mjs`
+- `node .\test\test-provider-pool-config-security.mjs`
+- `node .\test\test-install-restore.mjs`
+- `node .\test\test-launch-ui.mjs`
+- `node .\test\test-launch-ui-unix.mjs`
+- 所有测试使用临时 config/state、假上游和动态非 `4610` 端口；不得访问、停止或替换真实 gateway。
+
+## 2026-08-14 外层并发不能复用 attempt 级活动计数
+
+### 现象
+
+- 上游 attempt 的 `active_proxy_request_count` 会在内部 retry wait 中归零，因此把它当作并发上限会让同一个外层请求等待重试时被后续请求绕过。
+- 不限制排队长度后，若在读取完整正文后才排队，多个最高 `100MiB` 请求体会同时堆在 gateway 内存；若只保留最近 100 条 request-link，队列超过 100 时又会失去可观测性。
+
+### 根因与处理
+
+- 新增独立 `requestConcurrency` 状态，只管理普通代理外层请求的 active lease 与 FIFO waiter，不能与 attempt 指标、管理请求或主动探针混用。
+- request-link 创建后、读取正文前 acquire；lease 覆盖 transport、错误策略、reasoning/续写与 retry wait。queued waiter 不读 body、不建 attempt；断开以 `client_disconnected` 零 attempt 收口并原位移除。
+- 默认 `max_concurrent_requests_enabled=true`、`max_concurrent_requests=15`；管理 API 对 JSON boolean 与 `1..64` 安全整数严格校验，热更新会 drain。关闭开关表示不限并发，保留数值并立即 FIFO 排空 waiter；无限队列的连接/内存风险由产品选择明确接受。
+- request-links 只裁剪 terminal history；queued/preparing/running 不淘汰。API 用 `queue_offset` / `queue_limit` 有界返回 queued 页，同时给出准确总数、位置和 omitted 数。shutdown 先以既有稳定 `503 gateway_shutting_down` 收口 queued waiter，再等待已获准请求。
+
+### 防回归与验证
+
+- `node .\test\test-request-concurrency-queue.mjs`
+- `node .\test\test-request-links.mjs`
+- `node --check .\gateway.mjs`
+- 上述测试使用独立临时目录、假上游和动态端口；queue 测试显式拒绝 `4610`，通过临时 restore 状态驱动 graceful shutdown，不会访问、停止、重启或替换真实 `127.0.0.1:4610` gateway。
+
+## 2026-08-14 管理页曾静默忽略观测存储配置
+
+### 现象
+
+- 向 `POST /__codex_retry_gateway/api/config` 提交 `observability` 后会返回 `200`，但模式、批量条数、大小和等待时间仍保持原值；日志阈值即使写进配置，也不会热更新当前 `WriteStream`。
+
+### 根因与处理
+
+- `buildEditableConfig()` 原先只合并规则、重试和探针字段，遗漏 `observability`，导致未知 payload 被顶层扩展保留时静默丢弃。
+- 启动加载需要兼容手工旧配置的回退逻辑，管理 API 则新增独立严格校验：非法类型、越界值、未知字段和日志容量冲突都会返回 `400 invalid_config`，不会替换当前 runtime 配置。
+- 保存成功后会按新模式重新安排 analytics / 拦截错误定时器；切到 audit 时先合并已有 `intercept-errors.json`，再刷出内存记录。日志批处理阈值改为可热更新，已有待写日志会按新大小或新等待时间重新安排。
+- audit 切换读取旧 `intercept-errors.json` 时不能在 `await` 前冻结内存数组：切换窗口内仍可能进来新的拦截记录。读盘完成后必须以**当前**内存记录覆盖同 attempt 的旧快照并统一发布，否则新记录会被历史快照覆盖丢失。
+
+### 防回归与验证
+
+- `node .\test\test-observability-persistence.mjs`
+- `node .\test\test-observability-management-ui.mjs`
+- 前者覆盖配置 API、lightweight -> audit 的已有 analytics / 拦截错误落盘、切换读盘窗口内新拦截记录不丢失、非法阈值 `400 invalid_config` 和日志批处理；后者覆盖真实管理页表单与单位换算保存。两者都使用隔离动态端口，不访问、停止或重启真实 `127.0.0.1:4610`。
+
+## 2026-08-13 观测批量落盘关闭过早会丢失半上传请求的最后样本
+
+### 现象
+
+- audit 模式下，恢复/关闭恰好发生在客户端只上传了一半请求体时，若先关闭 HTTP server，正在读取请求体的 handler 可能被底层连接提前断开；请求无法完成，最后一个 analytics 样本也无法在退出前刷盘。
+
+### 根因与处理
+
+- 原先关闭顺序先执行 `server.close()`，再等待或刷观测数据；`server.close()` 不适合作为“停止接收新请求但保留所有已进入 handler 请求”的 drain 原语。
+- `proxyRequest()` 从进入 gateway 到 handler 返回全程维护 `runtime.inflight_request_count`。关闭开始先设 `shutting_down=true`，新请求稳定返回 `503 gateway_shutting_down`；随后最多等待现有 in-flight 请求完成，刷 audit 队列与日志，最后才关闭 server。
+- 半上传回归不再依赖固定 `80ms`。测试轮询 request-links 中同一新请求的 `preparing + attempt_count=0`，确认它已经计入 in-flight 且仍在读取 body 后才 POST restore。
+
+### 防回归与验证
+
+- `node .\test\test-observability-persistence.mjs`
+- 覆盖请求体半上传、restore、请求最终 `200`、退出前 audit analytics 文件存在及样本未丢失；使用临时状态目录、假上游和动态端口，不访问、停止或重启真实 `127.0.0.1:4610`。
+
+## 2026-08-11 降智拦截与错误重试拦截统计拆分
+
+### 现象
+
+- 管理页“实际拦截”同时累计 reasoning 规则、六组错误重试策略、响应超时和流式检查上限；错误策略重试频繁时，流式实际拦截可能明显高于当前规则命中，无法单独判断降智规则处理量。
+
+### 根因与处理
+
+- `recordBlockedResponse()` 只有聚合计数和流式维度，没有记录拦截来源；reasoning 内部重试、错误策略重试/502、timeout 与检查上限都写入同一组 `blocked_*`。
+- 保留原 `blocked_response_count / blocked_streaming_count / blocked_non_streaming_count` 作为兼容聚合，并新增 `reasoning_blocked_*` 与 `error_retry_blocked_*` 两组来源计数；所有调用点显式传入 `reasoning`、`error_retry`、`timeout` 或 `inspection_limit`。
+- 管理页“降智拦截总数/占比”和流式/非流式降智卡片只读取 `reasoning_blocked_*`；新增“流式重试拦截 / 非流式重试拦截”卡片只读取 `error_retry_blocked_*`。transport `fetch failed` 没有上游响应，继续不计为响应拦截。
+
+### 防回归与验证
+
+- `test/test-upstream-error-policy.mjs` 先在旧混合卡片和缺失来源字段上失败，再用相互冲突的聚合/子计数执行内嵌 `fillMetrics()`，确保页面不回退到混合口径。
+- 隔离动态端口分别触发一次非流式 503 策略重试和一次非流式 reasoning 516 拦截，断言两组计数各自只增加一次；回归命令：`node .\test\test-upstream-error-policy.mjs`。
+- 不访问、重启或替换真实 `127.0.0.1:4610`。
+
+## 2026-08-11 Windows 根入口在 state 丢失后无法启动和关闭
+
+### 现象
+
+- gateway 进程健康、PID 与 `health.process_id` 一致、Codex provider 仍指向本地 gateway，但 `state.json` 丢失时，`start.cmd` 报 `no matching install state can supply original_base_url`。
+- 同一状态下 `stop.cmd` 报 `Install state file was not found`，既不能恢复 Codex 配置，也不能完成一键关闭。
+- 旧隔离测试只覆盖 state 正常存在的安装/恢复闭环，因此之前的 PASS 不能证明这个真实状态可用。
+
+### 根因与处理
+
+- 直接转发 `launch-ui.ps1` 会把缺 state 误判成首次 install；直接转发 `restore-codex-config.ps1` 则在 stop 前强制读取 state，两个入口都没有中间态恢复能力。
+- 新建 `scripts\one-click-gateway.ps1` 作为唯一根控制器，`start.cmd` / `stop.cmd` 分别固定传入 `-Action Start|Stop`，再由控制器委托现有 launch/restore 核心。
+- 只在 state 文件完全不存在、Codex 当前 provider 精确指向磁盘 gateway URL、磁盘 upstream 有效、最新同 provider 备份的 upstream 一致时重建标准 11 字段 state。
+- 存活 PID 必须通过 health 身份；PID 文件丢失时还必须同时通过 health、status、runtime config 和 config/state/log 规范路径绑定，才写回 PID。任一证据不一致都保持 fail-closed，不猜恢复点、不停止未验证进程。
+
+### 防回归与验证
+
+- `node .\test\test-root-gateway-control.mjs` 先在删除 state 后稳定复现 start 错误，再在删除 state 和 PID 后稳定复现 stop 留下监听进程；修复后完整通过。
+- 正向断言覆盖 start 恢复 state 且复用原 PID、stop 从 runtime 找回 PID、从精确备份恢复配置并关闭端口；反向断言覆盖错误 live PID 和错误 provider/upstream 备份均拒绝且不写 state、不停止健康实例。
+- 根入口专项与 `node .\scripts\test-launch-ui.mjs` 通过；PowerShell 7 与 Windows PowerShell 5.1 AST 通过。并行 UI WIP 曾让 `test/test-install-restore.mjs:857` 继续断言旧文案“实际拦截总数”；断言更新为降智与重试两组共六个独立统计标签后，`node .\scripts\test-install-restore.mjs` 再次通过。所有行为测试均使用临时 Codex 配置、临时状态目录、假上游和动态端口，未访问、重启或替换正在使用的 `127.0.0.1:4610`。
+
+## 2026-08-15 Windows 根关闭入口未完整转发参数且无法清理坏 PID
+
+### 现象
+
+- `stop.cmd -Quiet` 由 CMD 原样转发后，根控制器未声明 `Quiet`，PowerShell 报 `NamedParameterNotFound`。
+- 正常 `state.json` 存在但 `gateway.pid` 为非数字时，`stop-gateway.ps1` 直接转换为 `[int]` 并抛出；Node 侧 `parseInt()` 还会把带垃圾后缀的活 PID 误当成数字后进入身份校验。PID 文件缺失或为空时的 `exit` 还会中断调用它的恢复脚本，导致备份无法复制回 Codex 配置。
+
+### 根因与处理
+
+- 根控制器与恢复脚本遗漏了根 stop 的 `Quiet` 参数，和 README / build 中的参数表不一致。
+- PowerShell 的强制整数转换、Node 的前缀解析都没有遵循“无效 PID 只清理文件、绝不猜测或终止进程”的生命周期合同；子脚本的 `exit` 不适合作为 restore 调用链中的早退。
+- `one-click-gateway.ps1` 现显式接收并传递 `Quiet`；restore 在 quiet 模式下不输出恢复摘要。PowerShell 改用 `Int32.TryParse`，Node 改用完整十进制整数校验，二者都拒绝非正或超出 Int32 的 PID，清理文件后继续或返回调用方完成恢复。
+
+### 防回归与验证
+
+- `node .\test\test-root-gateway-control.mjs`
+- 用临时配置、状态目录和动态端口覆盖 root `stop.cmd -Quiet`、PowerShell 非数字 PID 的 quiet 恢复、缺失 PID 的普通恢复输出、Node 带垃圾后缀的活 PID 清理、配置/状态/PID 清理；不访问、停止或重启真实 `127.0.0.1:4610`。
 
 ## 2026-08-10 错误重试策略开关被撑成圆形
 
@@ -1983,6 +2203,108 @@
      - `node --check .\gateway.mjs`
      - 测试覆盖策略关闭、1 次/2 次配置重试、耗尽、列表外路径、固定间隔、等待中断连、deadline 拒绝派发、首 progress 窗口不得中断 transport 等待、attempt 详情和计数恒等式；全部使用动态端口，不接触真实 `127.0.0.1:4610`。
 
+64. 六组错误策略的新默认必须同时覆盖声明对象、兼容动作和安装复用
+   - 现象：
+     - 管理页需要默认显示六组策略全部开启；前五组为 `36000` 次、`10000ms`，`error.message` 兜底为 `10` 次、`10000ms`。
+     - 只改 retry 对象时，稀疏配置虽然在状态接口显示 HTTP 429 已开启，分类器仍可能被旧 `http_429_action=pass_through` 覆盖，实际不重试。
+   - 根因：
+     - 运行时、内嵌管理页、Node/PowerShell 安装器、示例配置分别维护默认值；旧 Capacity/429 动作还会参与分类和迁移。
+     - Node/PowerShell 复用路径若先补旧字段再判断其是否存在，会把“新旧字段全部缺失”误判为旧配置，生成 `guard_retry_attempts/0ms` 策略。
+   - 处理：
+     - 六组声明默认、UI 回退、安装器和示例配置统一为目标矩阵；无显式旧字段时 HTTP 429 兼容动作改为 `retry_then_pass_through`。
+     - 复用迁移在补字段前记录新对象与旧字段是否真实存在；只有显式旧字段才沿用旧 guard 预算和 `0ms`，完全缺失时使用声明默认对象。
+     - 已有合法六组对象和显式旧动作继续保留，不用默认值覆盖用户配置。
+   - 防回归：
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\scripts\test-install-restore.mjs`
+     - `node .\scripts\test-launch-ui.mjs`
+     - `node .\scripts\test-launch-ui-unix.mjs`
+     - 测试使用临时目录与动态端口；全量 E2E 的通用夹具显式关闭六组策略，避免默认 `10000ms` 等待污染非默认场景；不得访问或重启真实 `127.0.0.1:4610`。
+
+65. 六组错误策略的默认重试间隔调整为 30 秒
+   - 变更：
+     - 六组策略的开关和重试次数保持不变，声明默认间隔由 `10000ms` 调整为 `30000ms`。
+     - 已有配置中的合法显式间隔继续保留；显式旧 Capacity/429 字段迁移得到的 `interval_ms=0` 语义不变。
+   - 处理：
+     - 同步运行时声明、管理页缺失字段回退、Node/PowerShell 安装与复用、示例配置、当前文档和默认值断言。
+     - 测试中的健康等待、进程回收、正文长度以及用户自定义 `10000` 不属于默认重试间隔，不做机械替换。
+   - 防回归：
+     - `node .\test\test-upstream-error-policy.mjs`
+     - `node .\test\test-install-restore.mjs`
+     - `node .\test\test-launch-ui.mjs`
+     - `node .\test\test-launch-ui-unix.mjs`
+     - 测试使用临时目录与动态端口，不得访问或重启真实 `127.0.0.1:4610`。
+
+66. 拦截错误快照必须同时约束滚动时间、启动载入和普通停止边界
+   - 现象：
+     - 长时间没有新错误时，记录可能在进程内跨过 7 天边界；如果只在启动和新增时裁剪，管理 API 会继续暴露过期数据。
+     - 未来时间记录可能长期排在最前并挤占 2000 条配额；路径级 `stat()` 后再整文件 `readFile()` 也允许本地并发写者在检查后替换或增大快照。
+     - 普通受管 stop 若在 `pending_write=true` 时立即终止，最后一个正常 generation 可能与异常掉电一样丢失。
+   - 根因：
+     - 保留期原先缺少查询时滚动触发和未来时间上界；载入门槛若只依赖两次独立路径解析，不是原始输入硬上限。
+     - store 采用内存先行的异步写入队列，而 Node/PowerShell stop 需要显式等待管理 API 报告写入完成。
+   - 处理：
+     - 启动、record/update 和每次错误 API 查询前统一按 `[now-7d, now+5min]` 裁剪，再仅保留最新 2000 条；查询发现裁剪时立即更新内存并异步发布新快照。
+     - 启动使用同一 `FileHandle` 最多读取 `16 MiB+1` 字节，原始输入超过 16 MiB 或 JSON 中原始 records 超过 4000 条时，以空 degraded store 继续启动并记录稳定告警。
+     - Node 与 PowerShell 普通 stop 在验证 PID 身份后最多等待 2500ms，轮询 `pending_write=false`；degraded、接口不可用、响应非法或超时后仍按 best-effort 停止，异常终止不承诺零丢失。
+   - 防回归：
+     - `node .\test\test-request-error-persistence.mjs`
+     - `node .\scripts\test-install-restore.mjs`
+     - `node .\test\test-root-gateway-control.mjs`
+     - PowerShell AST 对当前实际存在的已跟踪 `.ps1` 全部解析；测试均使用临时状态目录和动态端口，不访问、停止或重启真实 `127.0.0.1:4610`。
+
+67. request-link 的“传输结束”和“预览完整”必须分开表达
+   - 现象：
+     - 大型请求/响应详情会同时显示“内容已完整接收”和“内容已截断”，用户无法判断是查看器滚动、传输异常还是后端确实只保留了前缀。
+     - 管理页另有 `1-100` 显示数量输入，即使用户希望查看全部当前记录，仍需要维护一份浏览器本地偏好。
+   - 根因：
+     - `complete` 表示请求体已经读完或响应已经结束，不表示 `text` 包含全部正文；正文预览另受每侧 `64 KiB` 上限约束。
+     - 页面只显示 `byte_length`，没有把 API 已返回的 `captured_bytes` 与原始总字节数并列展示。
+   - 处理：
+     - 截断正文显示“已保留 N / 原始 M 字节”，生命周期改为“传输已结束 / 传输尚未结束”，允许与“内容已截断”同时出现且语义不冲突。
+     - 移除管理页显示条数控件、本地偏好和 UI `limit` 查询；页面始终展示进程内当前保留的全部记录。服务端仍维持 100 条有界环形列表和兼容 `limit` API，避免无界内存增长并保留其它调用方契约。
+   - 防回归：
+     - `node .\test\test-request-links.mjs`
+     - 测试使用临时目录和动态端口，断言截断字节计数、页面无显示条数控件/偏好/`limit` 查询，并拒绝访问真实 `127.0.0.1:4610`。
+
+68. 内嵌管理页脚本中的正则反斜杠必须经过外层模板转义
+   - 现象：
+     - 拦截报错表的“查看返回”按钮无法打开数字索引对应的返回内容。
+     - `gateway.mjs` 源码看似使用 `/^\d+$/`，但生成到浏览器的脚本实际变成 `/^d+$/`，所有数字索引都会校验失败。
+   - 根因：
+     - `buildManagementHtml()` 使用模板字符串生成浏览器脚本；模板内单个反斜杠会先被 Node 解析，不能原样保留到生成结果。
+   - 处理：
+     - 模板源码写为 `/^\\d+$/`，确保最终浏览器脚本得到 `/^\d+$/`。
+   - 防回归：
+     - `node .\test\test-request-links.mjs`
+      - 测试必须检查生成后的内嵌脚本，而不是只检查 `gateway.mjs` 源文本；测试使用临时目录和动态端口，不访问真实 `127.0.0.1:4610`。
+
+69. 拦截报错的错误正文预览必须按实际协议类型和当前快照定位
+   - 现象：
+     - 流式 `response.failed` 的真实上游错误预览使用 `text/event-stream`，若测试只接受 `application/json` 会把有效 SSE 预览误判为失败。
+     - 组内“查看返回”若只依赖 request-link 序号，重启后序号复用或 100 条环形淘汰会展示错误内容；若不保留当前 API 快照，刷新后的旧 DOM 也无法可靠定位 record。
+   - 根因：
+     - 非流式策略错误和流式 SSE 策略错误的内容类型不同，但二者都属于 gateway 已接管的上游错误正文。
+     - request-link 仅为进程内、可淘汰的实时索引，不能充当 7 天持久化拦截错误的稳定内容引用。
+   - 处理：
+     - 仅在真实 fetch 已开始且 `blocked_by_gateway=true` 的策略错误中持久化最多 `64 KiB` 的 `upstream_error_content`；保留 JSON/SSE 内容类型、总字节数、截断、传输结束和未脱敏标记。
+     - 管理页刷新时缓存本次 `groups`，每行保存稳定 group key 与记录索引；点击只在行仍属于列表、索引为十进制安全整数且对应 record 确有预览时打开现有详情 dialog。
+   - 防回归：
+     - `node .\test\test-request-links.mjs`
+     - `node .\test\test-request-error-persistence.mjs`
+     - 测试与浏览器验收均使用临时状态目录和动态端口，不访问、停止或重启真实 `127.0.0.1:4610`。
+
+70. 上游错误正文预览不得随 analytics attempt sample 扩散
+   - 现象：
+     - `upstream_error_content` 通过共用 reasoning sample 进入 `recent_samples` 和 `reasoning-behavior-YYYY-MM-DD.json`，使本应仅用于拦截错误查看的未脱敏正文扩大到 analytics 与导出链路。
+   - 根因：
+     - attempt 收口先 clone 完整 sample，再同时交给 request-link、拦截错误 store 和 analytics 缓冲；新增预览字段未在 analytics 投影处显式排除。
+   - 处理：
+     - `recordReasoningBehaviorSample()` 在 clone 前单独保留受限预览，仅将其传给独立拦截错误 store；`clonePlainSample()` 对 analytics/recent sample 固定投影为 `upstream_error_content: null`。
+   - 防回归：
+     - `node .\test\test-request-error-persistence.mjs`
+     - 解析临时状态目录中的 `reasoning-behavior-*.json`，断言每条 `samples[].upstream_error_content` 均为空；测试使用动态端口，不访问、停止或重启真实 `127.0.0.1:4610`。
+
 ### 2026-06-26 实测证据
 
 - 假上游 E2E
@@ -2017,3 +2339,68 @@
     - `url: http://127.0.0.1:4610/responses`
     - 并自动进入 `Reconnecting...`
   - gateway 恢复后，`codex exec` 在临时目录再次成功返回 `OK`
+## 2026-08-13 审计观测在磁盘故障时不能形成紧密重试或无界日志队列
+
+### 现象
+
+- audit 模式的 analytics 目录不可写时，关闭流程若在有限预算内反复强制刷盘，会对同一立即失败的 I/O 持续重试。
+- 日志归档若仅按 `gateway.log.` 前缀清理，可能误删用户手工创建的同前缀备份；慢盘也可能让每条日志闭包持续堆入内存。
+
+### 根因与处理
+
+- 关闭刷盘改为每个已经待写的 analytics / 拦截错误批次只尝试一次，并只等待到统一关闭 deadline；正常运行时仍保留指数退避重试。
+- 归档清理只匹配 gateway 自己的 `时间戳.PID.UUID` 文件名。文件日志待写队列限制为 `4MB`，超出部分仍输出当前控制台但不再排入文件队列，因此普通代理不等待慢盘。
+
+### 防回归与验证
+
+- `node .\test\test-observability-persistence.mjs`
+- 覆盖 analytics 目录不可写时代理成功、内存上限、无未处理异常，以及日志轮转不删除同前缀用户备份；全部使用临时目录和动态端口，不访问真实 `127.0.0.1:4610`。
+
+## 2026-08-13 文件日志也必须批量写入，不能把观测落盘压力转移到日志
+
+### 现象
+
+- analytics 与拦截错误已改为内存 batch，但文件 logger 仍可能每条已记录事件分别调用一次 `WriteStream.write()`。
+
+### 根因与处理
+
+- 文件日志先进入有界内存 batch，默认累计 `64KB` 或最多等待 `500ms` 后合并写入；关闭时主动刷出最后一批。
+- 轮转、总保留上限、精确归档名清理和 `4MB` 慢盘队列上限保持不变。队列超限仍输出当前控制台，不阻塞普通代理。
+
+### 防回归与验证
+
+- `node .\test\test-observability-persistence.mjs`
+- 测试使用临时目录和动态端口，断言命中日志在最长等待前不立即落盘、到期后合并写入；不访问、停止或重启真实 `127.0.0.1:4610`。
+
+## 2026-08-13 慢盘日志队列上限不能写死
+
+### 现象
+
+- analytics、拦截错误和大部分日志批量参数已经可以从 `config.json` 调整，但慢盘时文件日志待写队列仍固定为 `4MB`，无法按机器内存和磁盘性能调整。
+
+### 根因与处理
+
+- logger 的入队判断和状态返回直接引用固定常量，没有读取 `observability.logs`。
+- 新增 `observability.logs.queue_max_bytes`，默认 `4MB`，允许 `64KB..64MB`；logger 使用规范化后的值限制待写队列。`flush_byte_threshold` 同时自动收敛到不超过队列、单文件和总保留上限，避免配置出永远达不到的批次阈值。
+
+### 防回归与验证
+
+- `node .\test\test-observability-persistence.mjs`
+- 隔离测试断言自定义队列上限会进入运行配置、批量阈值随有效队列收敛，超过允许范围时回退默认 `4MB`；测试使用临时目录和动态端口，不访问、停止或重启真实 `127.0.0.1:4610`。
+
+## 2026-08-14 观测配置保存必须串行且内存上限要立即生效
+
+### 现象
+
+- 两个同时到达的 `POST /api/config` 都可能从同一旧配置合并局部 patch，后完成的写入会覆盖先完成的观测模式或日志阈值。
+- lightweight 模式把内存上限调小后，既有 analytics buffer、拦截错误和日缓存会继续留在内存，直到后续流量触发另一轮裁剪。
+
+### 根因与处理
+
+- 配置构建和异步写盘之间没有单一队列，且配置文件直接覆盖；现在每个保存任务在队列内基于最新 runtime 合并，临时文件写完后原子替换，写入失败返回 `500 config_write_failed` 且保留旧 runtime。
+- 保存观测配置后，lightweight 路径立即执行 analytics buffer、拦截错误与日缓存的内存上限收敛，不创建审计快照。
+
+### 防回归与验证
+
+- `node .\test\test-observability-persistence.mjs`
+- 该隔离测试以受控配置写入延迟稳定复现并发局部保存，覆盖最终 runtime/磁盘配置合并、目录型配置目标的稳定写失败、以及轻量模式下调上限后立即裁剪；使用临时目录和动态端口，不访问、停止或重启真实 `127.0.0.1:4610`。

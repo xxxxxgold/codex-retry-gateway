@@ -206,7 +206,7 @@ function Normalize-LatencyGuard {
 function Normalize-RetryPolicyCount {
   param(
     $Value,
-    [long]$DefaultValue = 3
+    [long]$DefaultValue = 36000
   )
 
   $parsed = [long]0
@@ -225,9 +225,9 @@ function Normalize-RetryPolicyCount {
 function Normalize-RetryPolicy {
   param(
     $Value,
-    [bool]$DefaultEnabled = $false,
-    [long]$DefaultMaxRetries = 3,
-    [long]$DefaultIntervalMs = 1000
+    [bool]$DefaultEnabled = $true,
+    [long]$DefaultMaxRetries = 36000,
+    [long]$DefaultIntervalMs = 30000
   )
 
   $enabledValue = Get-OptionalPropertyValue -Object $Value -Name "enabled" -DefaultValue $DefaultEnabled
@@ -247,9 +247,9 @@ function New-LegacyRetryPolicy {
   param(
     [string]$Action,
     [long]$GuardRetryAttempts,
-    [bool]$DefaultEnabled = $false,
-    [long]$DefaultMaxRetries = 3,
-    [long]$DefaultIntervalMs = 1000
+    [bool]$DefaultEnabled = $true,
+    [long]$DefaultMaxRetries = 36000,
+    [long]$DefaultIntervalMs = 30000
   )
 
   $enabled = $Action -eq "retry_then_pass_through" -or $Action -eq "retry_then_502"
@@ -301,7 +301,7 @@ function ConvertTo-CanonicalJson {
   )
 
   $canonical = ConvertTo-CanonicalJsonNode -Value $Value
-  return ($canonical | ConvertTo-Json -Depth 20 -Compress)
+  return ($canonical | ConvertTo-Json -Depth 100 -Compress)
 }
 
 function Write-JsonFile {
@@ -312,7 +312,7 @@ function Write-JsonFile {
     $Value
   )
 
-  $json = $Value | ConvertTo-Json -Depth 20
+  $json = $Value | ConvertTo-Json -Depth 100
   Write-Utf8NoBomFile -Path $Path -Content ($json + "`n")
 }
 

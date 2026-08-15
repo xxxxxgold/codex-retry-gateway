@@ -1,6 +1,7 @@
 param(
   [string]$StateRoot = "$HOME\.codex-retry-gateway",
-  [string]$CodexConfigPath = "$HOME\.codex\config.toml"
+  [string]$CodexConfigPath = "$HOME\.codex\config.toml",
+  [switch]$Quiet
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,6 +24,8 @@ if ([string]::IsNullOrWhiteSpace($backupPath) -or -not (Test-Path -LiteralPath $
 Copy-Item -LiteralPath $backupPath -Destination $CodexConfigPath -Force
 Remove-Item -LiteralPath $paths.StatePath -Force -ErrorAction SilentlyContinue
 
-Write-Output "Restored Codex config"
-Write-Output "config=$CodexConfigPath"
-Write-Output "restored_from=$backupPath"
+if (-not $Quiet) {
+  Write-Output "Restored Codex config"
+  Write-Output "config=$CodexConfigPath"
+  Write-Output "restored_from=$backupPath"
+}

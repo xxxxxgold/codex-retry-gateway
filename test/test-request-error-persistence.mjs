@@ -2,7 +2,7 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -16,6 +16,7 @@ const stopGatewayPowerShellPath = path.join(gatewayRoot, "scripts", "stop-gatewa
 const API_PATH = "/__codex_retry_gateway/api/intercept-errors";
 const HEALTH_PATH = "/__codex_retry_gateway/health";
 const REQUEST_LINKS_PATH = "/__codex_retry_gateway/api/request-links";
+const REASONING_BEHAVIOR_PATH = "/__codex_retry_gateway/api/analytics/reasoning";
 const SENTINELS = [
   "PROMPT_PRIVATE_SENTINEL",
   "ANSWER_PRIVATE_SENTINEL",
@@ -225,6 +226,9 @@ function baseConfig(port, upstreamOrigin) {
     request_body_limit_bytes: 1024 * 1024,
     health_path: HEALTH_PATH,
     log_match: true,
+    observability: {
+      persistence_mode: "audit",
+    },
   };
 }
 
@@ -284,6 +288,32 @@ function largeStreamingCapacityPayload() {
   ].join('\n');
 }
 
+function mixedStreamingCapacityPayload() {
+  return [
+    'event: response.output_text.delta',
+    `data: ${JSON.stringify({
+      type: 'response.output_text.delta',
+      delta: 'STREAM_NORMAL_OUTPUT_PRIVATE_SENTINEL',
+    })}`,
+    '',
+    'event: response.failed',
+    `data: ${JSON.stringify({
+      type: 'response.failed',
+      response: {
+        id: 'stream_mixed_persistence_fixture',
+        status: 'failed',
+        error: {
+          code: 'server_is_overloaded',
+          message: 'STREAM_MIXED_UPSTREAM_ERROR_PRIVATE_SENTINEL',
+        },
+      },
+    })}`,
+    '',
+    'data: [DONE]',
+    '',
+  ].join('\n');
+}
+
 function createFakeUpstream() {
   const attempts = new Map();
   const server = http.createServer(async (req, res) => {
@@ -307,6 +337,11 @@ function createFakeUpstream() {
     if (caseName === 'stream-capacity' && attemptNumber === 1) {
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
       res.end(largeStreamingCapacityPayload());
+      return;
+    }
+    if (caseName === 'stream-mixed-capacity' && attemptNumber === 1) {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.end(mixedStreamingCapacityPayload());
       return;
     }
     if (shouldFailFirst) {
@@ -506,6 +541,13 @@ async function run() {
       stream: true,
     });
     assert(streamingCapacity.response.status === 200, '流式 Capacity 错误重试后应恢复成功');
+    const mixedStreamingCapacity = await sendProxyRequest(origin, {
+      caseName: 'stream-mixed-capacity',
+      sessionId: 'session-stream-mixed-persistence',
+      turnId: 'turn-stream-mixed-persistence',
+      stream: true,
+    });
+    assert(mixedStreamingCapacity.response.status === 200, '混合流式 Capacity 错误重试后应恢复成功');
 
     const bodyFallback = await sendProxyRequest(origin, {
       caseName: "body-fallback",
@@ -543,12 +585,12 @@ async function run() {
 
     const snapshot = await waitForInterceptSnapshot(
       origin,
-      (payload) => payload.total_records === 14 && payload.persistence_status === "ready" && payload.pending_write === false,
+      (payload) => payload.total_records === 15 && payload.persistence_status === "ready" && payload.pending_write === false,
       "拦截报错未在限定时间内完成持久化",
     );
     assert(snapshot.retention_days === 7 && snapshot.max_records === 2000, "API 应返回保留期和全局上限");
-    assert(snapshot.total_groups === 6, "同 session 应聚合为六个会话组");
-    assert(snapshot.returned_groups === 6 && snapshot.omitted_groups === 0, "有界查询应返回所有小规模组");
+    assert(snapshot.total_groups === 7, "同 session 应聚合为七个会话组");
+    assert(snapshot.returned_groups === 7 && snapshot.omitted_groups === 0, "有界查询应返回所有小规模组");
     const groups = snapshot.groups;
     for (let index = 1; index < groups.length; index += 1) {
       assert(
@@ -560,9 +602,9 @@ async function run() {
       `${origin}${API_PATH}?group_limit=2&per_group_limit=1`,
     );
     assert(
-      boundedSnapshot.payload?.total_groups === 6 &&
+      boundedSnapshot.payload?.total_groups === 7 &&
         boundedSnapshot.payload?.returned_groups === 2 &&
-        boundedSnapshot.payload?.omitted_groups === 4,
+        boundedSnapshot.payload?.omitted_groups === 5,
       "有界查询应保留总组数并报告未返回组数",
     );
     assert(
@@ -575,6 +617,7 @@ async function run() {
     const otherGroup = groups.find((group) => group.session_id === "session-other-persistence");
     const fallbackGroup = groups.find((group) => group.session_id === "session-body-fallback");
     const streamGroup = groups.find((group) => group.session_id === 'session-stream-persistence');
+    const mixedStreamGroup = groups.find((group) => group.session_id === 'session-stream-mixed-persistence');
     assert(sharedGroup?.total_errors === 4, "同 session 的 429、reasoning 和 503 错误应合并");
     assert(otherGroup?.total_errors === 4, "不同 session 的策略错误应在另一组");
     assert(fallbackGroup?.total_errors === 1, "非法/超长 header 应回退到 body session");
@@ -586,10 +629,17 @@ async function run() {
     assert(
       streamingErrorContent?.text?.includes('STREAM_UPSTREAM_ERROR_PRIVATE_SENTINEL') &&
         streamingErrorContent.captured_bytes <= 64 * 1024 &&
-        streamingErrorContent.byte_length > 64 * 1024 &&
+        streamingErrorContent.byte_length <= 80 * 1024 &&
         streamingErrorContent.truncated === true &&
         streamingErrorContent.complete === true,
-      '流式上游错误内容应保留 64 KiB 受限前缀、总字节数和截断状态',
+      '流式上游错误内容应仅保存触发策略的事件',
+    );
+    const mixedStreamingErrorContent = mixedStreamGroup?.records?.[0]?.upstream_error_content;
+    assert(
+      mixedStreamGroup?.total_errors === 1 &&
+        mixedStreamingErrorContent?.text?.includes('STREAM_MIXED_UPSTREAM_ERROR_PRIVATE_SENTINEL') &&
+        !mixedStreamingErrorContent?.text?.includes('STREAM_NORMAL_OUTPUT_PRIVATE_SENTINEL'),
+      '混合流式错误预览不得保存前面的正常输出内容',
     );
     assert(
       groups.filter((group) => String(group.group_key || "").startsWith("gateway_request:")).length === 2,
@@ -652,12 +702,34 @@ async function run() {
     const requestLinks = await fetchJson(`${origin}${REQUEST_LINKS_PATH}?limit=100`);
     const fallbackLink = requestLinks.payload?.entries?.find((entry) => entry.session_id === "session-body-fallback");
     assert(fallbackLink?.turn_id === "header-turn-body-fallback", "request-link 摘要应按字段保留 header 优先的 turn");
+    const reasoningBehavior = await fetchJson(`${origin}${REASONING_BEHAVIOR_PATH}`);
+    assert(
+      reasoningBehavior.response.ok &&
+        Array.isArray(reasoningBehavior.payload?.recent_samples) &&
+        reasoningBehavior.payload.recent_samples.every((sample) => !sample?.upstream_error_content),
+      "analytics API recent_samples 不得返回上游错误正文预览字段",
+    );
     const persistenceFile = path.join(mainRoot, "intercept-errors.json");
     const persistedText = await readFile(persistenceFile, "utf8");
     const allMainText = `${JSON.stringify(snapshot)}\n${persistedText}`;
     for (const sentinel of SENTINELS.filter((value) => value !== "UPSTREAM_MESSAGE_PRIVATE_SENTINEL")) {
       assert(!allMainText.includes(sentinel), `持久化 API/文件不得泄露 sentinel: ${sentinel}`);
     }
+    const analyticsRoot = path.join(mainRoot, "analytics");
+    const analyticsFiles = await readdir(analyticsRoot).catch(() => []);
+    const analyticsSnapshots = await Promise.all(
+      analyticsFiles
+        .filter((fileName) => /^reasoning-behavior-.*\.json$/.test(fileName))
+        .map(async (fileName) => JSON.parse(await readFile(path.join(analyticsRoot, fileName), "utf8"))),
+    );
+    assert(
+      analyticsSnapshots.every((snapshot) =>
+        (Array.isArray(snapshot?.samples) ? snapshot.samples : []).every(
+          (sample) => !sample?.upstream_error_content,
+        ),
+      ),
+      "analytics 样本不得保存上游错误正文预览字段",
+    );
 
     await stopGateway(gateway);
     gateway = null;
@@ -668,10 +740,10 @@ async function run() {
     await waitForHealth(origin, gateway);
     const afterRestart = await waitForInterceptSnapshot(
       origin,
-      (payload) => payload.total_records === 14 && payload.pending_write === false,
+      (payload) => payload.total_records === 15 && payload.pending_write === false,
       "gateway 重启后未能读取拦截错误快照",
     );
-    assert(afterRestart.total_groups === 6, "重启后 session 聚合组数应保持不变");
+    assert(afterRestart.total_groups === 7, "重启后 session 聚合组数应保持不变");
     await stopGateway(gateway);
     gateway = null;
 
@@ -1001,7 +1073,15 @@ async function run() {
     assert(ioSnapshot.groups[0]?.session_id === "io-failure-session", "I/O 故障时 API 仍应提供内存聚合");
     const ioStatus = await fetchJson(`${origin}${HEALTH_PATH}`);
     assert(ioStatus.response.ok && ioStatus.payload?.ok === true, "持久化 I/O 故障不得终止 gateway");
-    const ioLogText = await readFile(files.logPath, "utf8");
+    let ioLogText = "";
+    const ioLogDeadline = Date.now() + 3000;
+    while (Date.now() < ioLogDeadline) {
+      ioLogText = await readFile(files.logPath, "utf8").catch(() => "");
+      if (ioLogText.includes("[intercept-error-store]")) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
     assert(ioLogText.includes("[intercept-error-store]"), "持久化故障应产生可识别内部警告");
     for (const sentinel of SENTINELS) {
       assert(!ioLogText.includes(sentinel), `持久化警告不得泄露 sentinel: ${sentinel}`);

@@ -1,28 +1,27 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 
-set "SCRIPT_DIR=%~dp0"
-set "LAUNCH_SCRIPT=%SCRIPT_DIR%start.ps1"
-
-if not exist "%LAUNCH_SCRIPT%" (
-  echo launch script not found: "%LAUNCH_SCRIPT%"
-  exit /b 1
+set "TARGET_SCRIPT=%~dp0scripts\one-click-gateway.ps1"
+if not exist "%TARGET_SCRIPT%" (
+  echo Gateway start script not found: "%TARGET_SCRIPT%"
+  exit /b 2
 )
 
+set "POWERSHELL_EXE="
 where pwsh.exe >nul 2>nul
-if not errorlevel 1 (
-  set "POWERSHELL_EXE=pwsh.exe"
-) else (
+if not errorlevel 1 set "POWERSHELL_EXE=pwsh.exe"
+
+if not defined POWERSHELL_EXE (
   where powershell.exe >nul 2>nul
-  if not errorlevel 1 (
-    set "POWERSHELL_EXE=powershell.exe"
-  ) else (
-    echo PowerShell executable not found. Install PowerShell 5.1+ or PowerShell 7+.
-    exit /b 1
-  )
+  if not errorlevel 1 set "POWERSHELL_EXE=powershell.exe"
 )
 
-"%POWERSHELL_EXE%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%LAUNCH_SCRIPT%" %*
+if not defined POWERSHELL_EXE (
+  echo PowerShell executable not found. Install PowerShell 5.1+ or PowerShell 7+.
+  exit /b 2
+)
+
+"%POWERSHELL_EXE%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%TARGET_SCRIPT%" -Action Start %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
-exit /b %EXIT_CODE%
+endlocal & exit /b %EXIT_CODE%

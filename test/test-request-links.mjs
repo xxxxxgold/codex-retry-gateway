@@ -1271,6 +1271,18 @@ async function run() {
     const listItemFunctionMatch = inlineScript.match(
       /function createRequestLinkItem\([^)]*\) \{[\s\S]*?\n      \}/,
     );
+    const queuedItemFunctionMatch = inlineScript.match(
+      /function createQueuedRequestLinkItem\([^)]*\) \{[\s\S]*?\n      \}/,
+    );
+    const renderQueuedRequestLinksFunctionMatch = inlineScript.match(
+      /function renderQueuedRequestLinks\([^)]*\) \{[\s\S]*?\n      \}/,
+    );
+    const renderRequestLinksFunctionMatch = inlineScript.match(
+      /function renderRequestLinks\([^)]*\) \{[\s\S]*?\n      \}/,
+    );
+    const loadRequestLinksFunctionMatch = inlineScript.match(
+      /async function loadRequestLinks\([^)]*\) \{[\s\S]*?\n      \}/,
+    );
     const detailRendererFunctionMatch = inlineScript.match(
       /function renderRequestLinkDetail\([^)]*\) \{[\s\S]*?\n      \}/,
     );
@@ -1298,6 +1310,9 @@ async function run() {
     const loadInterceptErrorsFunctionMatch = inlineScript.match(
       /async function loadInterceptErrors\([^)]*\) \{[\s\S]*?\n      \}/,
     );
+    const fetchWithTimeoutFunctionMatch = inlineScript.match(
+      /async function fetchWithTimeout\([^)]*\) \{[\s\S]*?\n      \}/,
+    );
     const interceptErrorContentSectionFunctionMatch = inlineScript.match(
       /function createInterceptErrorContentSection\([^)]*\) \{[\s\S]*?\n      \}/,
     );
@@ -1317,6 +1332,13 @@ async function run() {
       "管理页应提供完整 JSON 与截断 JSON 的有界格式化函数",
     );
     assert(reasoningEffortLabelFunctionMatch, "管理页应提供英文推理强度格式化函数");
+    assert(
+      fetchWithTimeoutFunctionMatch &&
+        fetchWithTimeoutFunctionMatch[0].includes("AbortController") &&
+        fetchWithTimeoutFunctionMatch[0].includes("window.setTimeout") &&
+        fetchWithTimeoutFunctionMatch[0].includes("window.clearTimeout"),
+      "管理页实时轮询应使用有界超时，避免单个请求永久挂起",
+    );
     assert(httpChineseFunctionMatch && httpToneFunctionMatch, "管理页应提供中文状态码格式化和语义色函数");
     assert(genericCellFunctionMatch, "管理页应提供请求列表通用单元格函数");
     assert(modelCellFunctionMatch, "管理页应提供请求模型和思考强度单元格函数");
@@ -1327,6 +1349,13 @@ async function run() {
     assert(httpBadgesFunctionMatch, "管理页应提供可复用的客户端和上游状态码标签容器");
     assert(httpCellFunctionMatch, "管理页应提供客户端和上游两个状态码标签");
     assert(listItemFunctionMatch, "管理页应提供请求列表行构造函数");
+    assert(
+      queuedItemFunctionMatch &&
+        renderQueuedRequestLinksFunctionMatch &&
+        renderRequestLinksFunctionMatch &&
+        loadRequestLinksFunctionMatch,
+      "管理页应提供排队请求的安全渲染、分页和加载函数",
+    );
     assert(
       detailRendererFunctionMatch && contentSectionFunctionMatch,
       "管理页应提供请求详情和正文元信息渲染函数",
@@ -1349,7 +1378,7 @@ async function run() {
     assert(
       loadInterceptErrorsFunctionMatch[0].includes("url.searchParams.set('group_limit', '100')") &&
         loadInterceptErrorsFunctionMatch[0].includes("url.searchParams.set('per_group_limit', '50')") &&
-        loadInterceptErrorsFunctionMatch[0].includes("fetch(url.toString()") &&
+        loadInterceptErrorsFunctionMatch[0].includes("fetchWithTimeout(url.toString()") &&
         inlineScript.includes("refs.interceptErrorsList.addEventListener('toggle'") &&
         inlineScript.includes("openInterceptErrorGroupKeys.add(groupKey)") &&
         inlineScript.includes("openInterceptErrorGroupKeys.delete(groupKey)"),
@@ -1872,6 +1901,46 @@ async function run() {
         "三张表应统一显示模型和思考强度列，并保持其余列顺序",
       );
     }
+    const queuedRequestLinksTableHead = html.match(
+      /<div class="queued-request-link-table-head" aria-hidden="true">([\s\S]*?)<\/div>/,
+    )?.[1];
+    const queuedRequestLinksTableHeadLabels = queuedRequestLinksTableHead
+      ? [...queuedRequestLinksTableHead.matchAll(/<span>([^<]+)<\/span>/g)].map((match) => match[1])
+      : [];
+    assert(
+      queuedRequestLinksTableHeadLabels.join("|") === "请求|状态|位置|已等待|进入队列时间",
+      "排队列表应单独展示请求、状态、位置、等待时长和入队时间",
+    );
+    assert(
+      queuedItemFunctionMatch[0].includes("textContent") &&
+        !queuedItemFunctionMatch[0].includes("innerHTML") &&
+        queuedItemFunctionMatch[0].includes("queue_position") &&
+        queuedItemFunctionMatch[0].includes("queue_wait_ms") &&
+        !queuedItemFunctionMatch[0].includes("createRequestLinkModelCell") &&
+        !queuedItemFunctionMatch[0].includes("createRequestLinkTokenCell"),
+      "排队行应安全地只显示排队阶段已知字段，不能伪造模型或 Token 信息",
+    );
+    assert(
+      renderQueuedRequestLinksFunctionMatch[0].includes("queued_entries") &&
+        renderQueuedRequestLinksFunctionMatch[0].includes("queue_omitted_before") &&
+        renderQueuedRequestLinksFunctionMatch[0].includes("queue_omitted_after") &&
+        renderQueuedRequestLinksFunctionMatch[0].includes("requestLinksQueuePreviousButton.disabled") &&
+        renderQueuedRequestLinksFunctionMatch[0].includes("requestLinksQueueNextButton.disabled"),
+      "排队列表应按后端分页元数据更新范围与翻页禁用状态",
+    );
+    assert(
+      loadRequestLinksFunctionMatch[0].includes("url.searchParams.set('queue_offset'") &&
+        loadRequestLinksFunctionMatch[0].includes("url.searchParams.set('queue_limit'"),
+      "请求链接轮询应保留当前排队页 offset 和 limit",
+    );
+    assert(
+      renderRequestLinksFunctionMatch[0].includes("const activeCount = Number.isInteger(payload?.active_count)") &&
+        renderRequestLinksFunctionMatch[0].includes(
+          "group === requestLinkGroups.active ? activeCount : group.entries.length",
+        ) &&
+        renderRequestLinksFunctionMatch[0].includes("String(activeCount) +"),
+      "正在请求标题和摘要都应使用同一快照的 active_count，不能在分页后退化为当前页条数",
+    );
     const requestLinksTableHeadStyle = html.match(
       /\.request-links-table-head \{([^}]*)\}/,
     )?.[1];
@@ -1963,6 +2032,13 @@ async function run() {
       'id="requestLinksSuccessCount"',
       'id="requestLinksFailureCount"',
       'id="requestLinksActiveProxyCount"',
+      'id="requestLinksQueuedCount"',
+      'id="requestLinksQueuedList"',
+      'id="requestLinksQueuePageMeta"',
+      'id="requestLinksQueuePreviousButton"',
+      'id="requestLinksQueueNextButton"',
+      'id="maxConcurrentRequestsEnabledInput"',
+      'id="maxConcurrentRequestsInput"',
       'id="interceptErrorsMeta"',
       'id="interceptErrorsList"',
       'id="requestLinkDetailDialog"',
@@ -2019,7 +2095,13 @@ async function run() {
       "data-intercept-error-record-index",
       "查看返回",
       "getRequestLinkGroup(entry)",
-      "refs.requestLinksActiveProxyCount.textContent = String(requestLinkGroups.active.entries.length);",
+      "syncConcurrencyLimitControlsFromForm",
+      "createQueuedRequestLinkItem",
+      "renderQueuedRequestLinks",
+      "queued_entries",
+      "queue_offset",
+      "queue_limit",
+      "data-request-links-queue-page",
       "refs.requestLinksTables.addEventListener('click'",
       "grid-template-columns: minmax(0, 1fr);",
       "grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);",

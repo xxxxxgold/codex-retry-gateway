@@ -114,18 +114,18 @@ $guardRetryAttempts = Normalize-RetryPolicyCount `
   -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "guard_retry_attempts") `
   -DefaultValue 5
 $capacityErrorAction = Normalize-UpstreamErrorAction -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "capacity_error_action") -DefaultValue $legacyCapacityAction
-$http429Action = Normalize-UpstreamErrorAction -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_429_action") -DefaultValue "pass_through"
+$http429Action = Normalize-UpstreamErrorAction -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_429_action") -DefaultValue "retry_then_pass_through"
 $hasCapacityRetry = $null -ne $existingGatewayConfig -and $null -ne $existingGatewayConfig.PSObject.Properties["capacity_retry"]
 $hasLegacyCapacityPolicy = $null -ne $existingGatewayConfig -and (
   $null -ne $existingGatewayConfig.PSObject.Properties["capacity_error_action"] -or
   $null -ne $existingGatewayConfig.PSObject.Properties["retry_upstream_capacity_errors"]
 )
 $capacityRetry = if ($hasCapacityRetry) {
-  Normalize-RetryPolicy -Value $existingGatewayConfig.capacity_retry -DefaultEnabled $true -DefaultMaxRetries 5
+  Normalize-RetryPolicy -Value $existingGatewayConfig.capacity_retry -DefaultEnabled $true -DefaultMaxRetries 36000 -DefaultIntervalMs 30000
 } elseif ($hasLegacyCapacityPolicy) {
-  New-LegacyRetryPolicy -Action $capacityErrorAction -GuardRetryAttempts $guardRetryAttempts -DefaultEnabled $true -DefaultMaxRetries 5
+  New-LegacyRetryPolicy -Action $capacityErrorAction -GuardRetryAttempts $guardRetryAttempts -DefaultEnabled $true -DefaultMaxRetries 36000 -DefaultIntervalMs 30000
 } else {
-  Normalize-RetryPolicy -Value $null -DefaultEnabled $true -DefaultMaxRetries 5
+  Normalize-RetryPolicy -Value $null -DefaultEnabled $true -DefaultMaxRetries 36000 -DefaultIntervalMs 30000
 }
 $hasHttp429Retry = $null -ne $existingGatewayConfig -and $null -ne $existingGatewayConfig.PSObject.Properties["http_429_retry"]
 $http429Retry = if ($hasHttp429Retry) {
@@ -136,11 +136,49 @@ $http429Retry = if ($hasHttp429Retry) {
   Normalize-RetryPolicy -Value $null
 }
 
+# 缺失或 JSON null 属性在读取时直接落为非空默认，避免 StrictMode 读取空命令输出的未赋值变量。
+$existingMaxConcurrentRequestsEnabled = Get-OptionalPropertyValue `
+  -Object $existingGatewayConfig `
+  -Name "max_concurrent_requests_enabled" `
+  -DefaultValue $true
+$maxConcurrentRequestsEnabled = if ($existingMaxConcurrentRequestsEnabled -is [bool]) {
+  $existingMaxConcurrentRequestsEnabled
+} else {
+  $true
+}
+$existingMaxConcurrentRequests = Get-OptionalPropertyValue `
+  -Object $existingGatewayConfig `
+  -Name "max_concurrent_requests" `
+  -DefaultValue 15
+$isMaxConcurrentRequestsInteger = (
+  $existingMaxConcurrentRequests -is [byte] -or
+  $existingMaxConcurrentRequests -is [int16] -or
+  $existingMaxConcurrentRequests -is [int32] -or
+  $existingMaxConcurrentRequests -is [int64] -or
+  (
+    $existingMaxConcurrentRequests -is [double] -and
+    -not [double]::IsNaN([double]$existingMaxConcurrentRequests) -and
+    -not [double]::IsInfinity([double]$existingMaxConcurrentRequests) -and
+    [math]::Truncate([double]$existingMaxConcurrentRequests) -eq [double]$existingMaxConcurrentRequests
+  )
+)
+$maxConcurrentRequests = if (
+  $isMaxConcurrentRequestsInteger -and
+  $existingMaxConcurrentRequests -ge 1 -and
+  $existingMaxConcurrentRequests -le 64
+) {
+  [int]$existingMaxConcurrentRequests
+} else {
+  15
+}
+
 $gatewayConfig = [ordered]@{
   listen_host = $ListenHost
   listen_port = $ListenPort
   upstream_base_url = $originalBaseUrl
   request_body_limit_bytes = [int](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "request_body_limit_bytes" -DefaultValue 104857600)
+  max_concurrent_requests_enabled = $maxConcurrentRequestsEnabled
+  max_concurrent_requests = $maxConcurrentRequests
   endpoints = @($mergedEndpoints)
   intercept_rule_mode = if ($legacyContinuationRuleMode) { "reasoning_tokens" } elseif (@("reasoning_tokens", "final_answer_only_high_xhigh", "none") -contains $normalizedInterceptRuleMode) { $normalizedInterceptRuleMode } else { "reasoning_tokens" }
   reasoning_match_mode = if ([string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "reasoning_match_mode") -eq "manual") { "manual" } else { "formula_518n_minus_2" }
@@ -157,12 +195,22 @@ $gatewayConfig = [ordered]@{
   upstream_unavailable_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "upstream_unavailable_retry")
   http_4xx_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_4xx_retry")
   http_5xx_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "http_5xx_retry")
-  error_message_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "error_message_retry")
+  error_message_retry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "error_message_retry") -DefaultEnabled $true -DefaultMaxRetries 10 -DefaultIntervalMs 30000
   latency_guard = Normalize-LatencyGuard -Value (Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "latency_guard")
   stream_action = if ($legacyContinuationRuleMode) { "continuation_recovery" } elseif ([string]::IsNullOrWhiteSpace($existingStreamAction)) { "continuation_recovery" } else { $existingStreamAction }
   continuation_marker_text = if ([string]::IsNullOrWhiteSpace([string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "continuation_marker_text"))) { "Continue thinking..." } else { [string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "continuation_marker_text") }
   log_match = [bool](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "log_match" -DefaultValue $true)
   health_path = if ([string]::IsNullOrWhiteSpace([string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "health_path"))) { "/__codex_retry_gateway/health" } else { [string](Get-OptionalPropertyValue -Object $existingGatewayConfig -Name "health_path") }
+}
+
+# 保留已有 raw 配置字段；以上安装器负责的字段优先.
+if ($existingGatewayConfig) {
+  $rawConfigClone = $existingGatewayConfig | ConvertTo-Json -Depth 100 | ConvertFrom-Json
+  foreach ($property in $rawConfigClone.PSObject.Properties) {
+    if (-not $gatewayConfig.Contains($property.Name)) {
+      $gatewayConfig[$property.Name] = $property.Value
+    }
+  }
 }
 
 if ($gatewayConfig.request_body_limit_bytes -le 0 -or $gatewayConfig.request_body_limit_bytes -eq 10485760) {

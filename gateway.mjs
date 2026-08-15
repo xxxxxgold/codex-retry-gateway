@@ -3,11 +3,51 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import http from "node:http";
-import { copyFile, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import fs from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
+import { ReadableStream } from "node:stream/web";
 import { TextDecoder } from "node:util";
 import { fileURLToPath } from "node:url";
+import {
+  acquireCompositeLease,
+  createProviderPoolRuntime,
+  createProviderPoolSharedState,
+  drainProviderPoolDispatchWaiters,
+  getProviderPoolRuntimeSnapshot,
+  hasStaticProviderPoolCandidate,
+  listProviderPoolAffinityCandidates,
+  releaseCompositeLease,
+  retireProviderPoolRuntime,
+  setProviderPoolRuntimeHealthHooks,
+} from "./provider-pool-runtime.mjs";
+import {
+  createProviderPoolHealthRuntime,
+  getProviderPoolHealthDecision,
+  getProviderPoolHealthSnapshot,
+  manualReleaseProviderPoolHealth,
+  recordProviderPoolHealthFailure,
+  recordProviderPoolHealthSuccess,
+  refreshProviderPoolHealth,
+  releaseProviderPoolHealthProbe,
+  releaseProviderPoolHealthRequest,
+  retireProviderPoolHealthIdentity,
+  tryAcquireProviderPoolHealthProbe,
+  updateProviderPoolHealthConfig,
+} from "./provider-pool-health.mjs";
+import { createProviderPoolAffinityStore } from "./provider-pool-affinity.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,12 +62,44 @@ const REASONING_BEHAVIOR_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/reasoning`
 const REASONING_BEHAVIOR_EXPORT_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/reasoning/export`;
 const HISTORICAL_IMPORT_API_PATH = `${ADMIN_BASE_PATH}/api/analytics/imports`;
 const PROBE_RUN_API_PATH = `${ADMIN_BASE_PATH}/api/probe/run`;
+const PROVIDER_POOL_HEALTH_RELEASE_API_PATH = `${ADMIN_BASE_PATH}/api/provider-pool/health/release`;
 const RESTORE_API_PATH = `${ADMIN_BASE_PATH}/api/restore`;
 const FAVICON_PATH = "/favicon.ico";
 const DEFAULT_REQUEST_BODY_LIMIT_BYTES = 100 * 1024 * 1024;
 const LEGACY_REQUEST_BODY_LIMIT_BYTES = 10 * 1024 * 1024;
+const DEFAULT_MAX_CONCURRENT_REQUESTS = 15;
+const MIN_MAX_CONCURRENT_REQUESTS = 1;
+const MAX_MAX_CONCURRENT_REQUESTS = 64;
+const CONFIG_SCHEMA_VERSION = 2;
+const INITIAL_CONFIG_REVISION = 1;
+const PROVIDER_POOL_MAX_QUEUED_REQUESTS = 100;
+const PROVIDER_POOL_MAX_PROVIDERS = 128;
+const PROVIDER_POOL_MAX_ACCOUNTS = 256;
+const PROVIDER_POOL_MAX_ROUTES = 256;
+const PROVIDER_POOL_MAX_CREDENTIAL_BYTES = 16 * 1024;
+const PROVIDER_POOL_MAX_TIMER_MS = 2_147_483_647;
+const PROVIDER_POOL_ID_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
+const PROVIDER_POOL_ERROR_CODE_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._:-]{0,126}[A-Za-z0-9])?$/;
+const PROVIDER_POOL_SUPPORTED_PATHS = new Set([
+  "/responses",
+  "/v1/responses",
+  "/chat/completions",
+  "/v1/chat/completions",
+]);
 const REASONING_BEHAVIOR_SCHEMA_VERSION = 3;
 const REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT = 500;
+const RUNTIME_IDENTITY_CACHE_TTL_MS = 3000;
+const OBSERVABILITY_WARNING_INTERVAL_MS = 30 * 1000;
+const OBSERVABILITY_RETRY_MIN_DELAY_MS = 500;
+const OBSERVABILITY_RETRY_MAX_DELAY_MS = 30 * 1000;
+const OBSERVABILITY_SHUTDOWN_FLUSH_TIMEOUT_MS = 2500;
+const CONFIG_WRITE_TEST_MAX_DELAY_MS = 5 * 1000;
+const LOG_WRITE_QUEUE_DEFAULT_MAX_BYTES = 4 * 1024 * 1024;
+const LOG_WRITE_QUEUE_CONFIG_MAX_BYTES = 64 * 1024 * 1024;
+const LOG_FLUSH_BYTE_THRESHOLD_MAX_BYTES = 4 * 1024 * 1024;
+const LOG_FLUSH_BYTE_THRESHOLD = 64 * 1024;
+const LOG_FLUSH_MAX_DELAY_MS = 500;
+const LOG_ARCHIVE_FILE_NAME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.\d+\.[0-9a-f-]{36}$/;
 const REASONING_BEHAVIOR_MAX_INLINE_RANGE_DAYS = 7;
 const REASONING_BEHAVIOR_MAX_EXPORT_RANGE_DAYS = 31;
 const REASONING_BEHAVIOR_BACKGROUND_EXPORT_MIN_DAYS = 32;
@@ -83,36 +155,37 @@ const UPSTREAM_ERROR_ACTIONS = new Set([
   UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH,
   UPSTREAM_ERROR_ACTION_RETRY_THEN_502,
 ]);
-const RETRY_POLICY_DEFAULT_MAX_RETRIES = 3;
-const RETRY_POLICY_DEFAULT_INTERVAL_MS = 1000;
+const RETRY_POLICY_DEFAULT_MAX_RETRIES = 36000;
+const RETRY_POLICY_DEFAULT_INTERVAL_MS = 30000;
+const ERROR_MESSAGE_RETRY_DEFAULT_MAX_RETRIES = 10;
 const DEFAULT_CAPACITY_RETRY = Object.freeze({
   enabled: true,
-  max_retries: 5,
+  max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
   interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
 });
 const DEFAULT_HTTP_429_RETRY = Object.freeze({
-  enabled: false,
+  enabled: true,
   max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
   interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
 });
 const DEFAULT_UPSTREAM_UNAVAILABLE_RETRY = Object.freeze({
-  enabled: false,
+  enabled: true,
   max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
   interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
 });
 const DEFAULT_HTTP_4XX_RETRY = Object.freeze({
-  enabled: false,
+  enabled: true,
   max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
   interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
 });
 const DEFAULT_HTTP_5XX_RETRY = Object.freeze({
-  enabled: false,
+  enabled: true,
   max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
   interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
 });
 const DEFAULT_ERROR_MESSAGE_RETRY = Object.freeze({
-  enabled: false,
-  max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
+  enabled: true,
+  max_retries: ERROR_MESSAGE_RETRY_DEFAULT_MAX_RETRIES,
   interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
 });
 const FIRST_PROGRESS_ACTIONS = new Set([
@@ -123,6 +196,24 @@ const MAX_RETRY_AFTER_MS = 60 * 1000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const PRE_PROGRESS_BUFFER_LIMIT_BYTES = 1024 * 1024;
 const SSE_DISCARD_SCAN_CHUNK_BYTES = 64 * 1024;
+const PROVIDER_CREDENTIAL_REDACTION_TEXT_CANDIDATES = Object.freeze([
+  "[REDACTED_PROVIDER_CREDENTIAL]",
+  "[REDACTED]",
+  "[MASKED]",
+  "*",
+  "#",
+]);
+const PROVIDER_CREDENTIAL_REDACTION_INVALIDATED_HEADERS = new Set([
+  "content-length",
+  "etag",
+  "content-md5",
+  "digest",
+  "content-digest",
+  "repr-digest",
+  "last-modified",
+  "content-range",
+  "accept-ranges",
+]);
 const REASONING_ANALYSIS_CORE_FIELDS = [
   "reasoning_tokens",
   "final_answer_only",
@@ -139,11 +230,65 @@ const REASONING_ANALYSIS_FIELDS = [
   "blocked_status",
 ];
 
+function createDefaultProviderPoolConfig() {
+  return {
+    enabled: false,
+    max_queued_requests: PROVIDER_POOL_MAX_QUEUED_REQUESTS,
+    upstream_fetch_concurrency: {
+      enabled: true,
+      limit: DEFAULT_MAX_CONCURRENT_REQUESTS,
+    },
+    selection: {
+      mode: "priority_overflow",
+      max_provider_switches_per_round: 2,
+      max_provider_switches_per_request: 8,
+    },
+    model_routing: {
+      enabled: false,
+    },
+    cooldown: {
+      enabled: true,
+      default_429_ms: 60 * 1000,
+      all_accounts_429_window_ms: 60 * 1000,
+      capacity_ms: 30 * 1000,
+      model_error_ms: 5 * 60 * 1000,
+      retry_after_min_ms: 1000,
+      retry_after_max_ms: 15 * 60 * 1000,
+    },
+    circuit_breaker: {
+      enabled: true,
+      transport_failure_threshold: 2,
+      transport_window_ms: 30 * 1000,
+      http_5xx_failure_threshold: 3,
+      http_5xx_window_ms: 60 * 1000,
+      open_base_ms: 30 * 1000,
+      open_max_ms: 5 * 60 * 1000,
+      half_open_max_probes: 1,
+      recovery_successes_per_step: 3,
+      recovery_weight_steps_bps: [2500, 5000, 7500, 10000],
+    },
+    stateful_affinity: {
+      enabled: true,
+      max_entries: 50_000,
+      idle_ttl_ms: 24 * 60 * 60 * 1000,
+      cleanup_interval_ms: 60 * 1000,
+      miss_policy: "discover_and_bind",
+      preserve_previous_response_id: true,
+    },
+    providers: [],
+  };
+}
+
 const DEFAULT_CONFIG = {
+  config_schema_version: CONFIG_SCHEMA_VERSION,
+  config_revision: INITIAL_CONFIG_REVISION,
   listen_host: "127.0.0.1",
   listen_port: 4610,
   upstream_base_url: "",
   request_body_limit_bytes: DEFAULT_REQUEST_BODY_LIMIT_BYTES,
+  max_concurrent_requests_enabled: true,
+  max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+  provider_pool: createDefaultProviderPoolConfig(),
   endpoints: ["/responses", "/chat/completions", "/v1/responses", "/v1/chat/completions"],
   intercept_rule_mode: INTERCEPT_RULE_MODE_REASONING_TOKENS,
   reasoning_match_mode: REASONING_MATCH_MODE_FORMULA_518N_MINUS_2,
@@ -154,7 +299,7 @@ const DEFAULT_CONFIG = {
   non_stream_status_code: 502,
   guard_retry_attempts: 5,
   capacity_error_action: UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH,
-  http_429_action: UPSTREAM_ERROR_ACTION_PASS_THROUGH,
+  http_429_action: UPSTREAM_ERROR_ACTION_RETRY_THEN_PASS_THROUGH,
   capacity_retry: { ...DEFAULT_CAPACITY_RETRY },
   http_429_retry: { ...DEFAULT_HTTP_429_RETRY },
   upstream_unavailable_retry: { ...DEFAULT_UPSTREAM_UNAVAILABLE_RETRY },
@@ -196,6 +341,28 @@ const DEFAULT_CONFIG = {
     long_context: {
       enabled: true,
       target_input_tokens: 460000,
+    },
+  },
+  observability: {
+    persistence_mode: "lightweight",
+    analytics: {
+      flush_sample_threshold: 100,
+      flush_byte_threshold: 32 * 1024 * 1024,
+      flush_max_delay_ms: 10 * 1000,
+      memory_limit_bytes: 64 * 1024 * 1024,
+    },
+    intercept_errors: {
+      flush_record_threshold: 20,
+      flush_byte_threshold: 1024 * 1024,
+      flush_max_delay_ms: 2 * 1000,
+      memory_limit_bytes: 16 * 1024 * 1024,
+    },
+    logs: {
+      max_file_bytes: 50 * 1024 * 1024,
+      retention_max_bytes: 200 * 1024 * 1024,
+      queue_max_bytes: LOG_WRITE_QUEUE_DEFAULT_MAX_BYTES,
+      flush_byte_threshold: LOG_FLUSH_BYTE_THRESHOLD,
+      flush_max_delay_ms: LOG_FLUSH_MAX_DELAY_MS,
     },
   },
 };
@@ -263,7 +430,7 @@ const INTERCEPT_ERROR_MAX_RECORDS = 2000;
 const INTERCEPT_ERROR_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const INTERCEPT_ERROR_MAX_LOADED_RECORDS = INTERCEPT_ERROR_MAX_RECORDS * 2;
 const INTERCEPT_ERROR_FUTURE_SKEW_MS = 5 * 60 * 1000;
-const INTERCEPT_ERROR_TEST_MAX_WRITE_DELAY_MS = 5000;
+const INTERCEPT_ERROR_TEST_MAX_DELAY_MS = 5000;
 const INTERCEPT_ERROR_DEFAULT_GROUP_LIMIT = 100;
 const INTERCEPT_ERROR_MAX_GROUP_LIMIT = 200;
 const INTERCEPT_ERROR_DEFAULT_PER_GROUP_LIMIT = 50;
@@ -959,6 +1126,895 @@ function normalizeRequestBodyLimitBytes(value, fallback = DEFAULT_REQUEST_BODY_L
   return normalized;
 }
 
+function normalizeMaxConcurrentRequestsEnabled(value, fallback = true) {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function normalizeMaxConcurrentRequests(value, fallback = DEFAULT_MAX_CONCURRENT_REQUESTS) {
+  return Number.isSafeInteger(value) &&
+    value >= MIN_MAX_CONCURRENT_REQUESTS &&
+    value <= MAX_MAX_CONCURRENT_REQUESTS
+    ? value
+    : fallback;
+}
+
+function normalizeEditableMaxConcurrentRequestsEnabled(value) {
+  if (typeof value !== "boolean") {
+    throw new Error("max_concurrent_requests_enabled 必须是 boolean");
+  }
+  return value;
+}
+
+function normalizeEditableMaxConcurrentRequests(value) {
+  if (
+    !Number.isSafeInteger(value) ||
+    value < MIN_MAX_CONCURRENT_REQUESTS ||
+    value > MAX_MAX_CONCURRENT_REQUESTS
+  ) {
+    throw new Error(
+      `max_concurrent_requests 必须是 ${MIN_MAX_CONCURRENT_REQUESTS}-${MAX_MAX_CONCURRENT_REQUESTS} 的整数`,
+    );
+  }
+  return value;
+}
+
+function isProviderPoolPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertProviderPoolKeys(value, allowedKeys, fieldName) {
+  if (!isProviderPoolPlainObject(value)) {
+    throw new Error(`${fieldName} 必须是对象`);
+  }
+  const allowed = new Set(allowedKeys);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new Error(`${fieldName} 包含未知字段 ${key}`);
+    }
+  }
+}
+
+function normalizeProviderPoolBoolean(value, fallback, fieldName) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") {
+    throw new Error(`${fieldName} 必须是 boolean`);
+  }
+  return value;
+}
+
+function normalizeProviderPoolInteger(value, fallback, minimum, maximum, fieldName) {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`${fieldName} 必须是 ${minimum}-${maximum} 的整数`);
+  }
+  return value;
+}
+
+function normalizeProviderPoolText(
+  value,
+  fallback,
+  fieldName,
+  { minimumLength = 1, maximumLength = 256, pattern = null } = {},
+) {
+  const source = value === undefined ? fallback : value;
+  if (typeof source !== "string") {
+    throw new Error(`${fieldName} 必须是字符串`);
+  }
+  const normalized = source.trim();
+  if (
+    normalized.length < minimumLength ||
+    normalized.length > maximumLength ||
+    /[\u0000-\u001f\u007f]/.test(normalized) ||
+    (pattern && !pattern.test(normalized))
+  ) {
+    throw new Error(`${fieldName} 格式无效`);
+  }
+  return normalized;
+}
+
+function normalizeProviderPoolId(value, fieldName) {
+  return normalizeProviderPoolText(value, "", fieldName, {
+    maximumLength: 64,
+    pattern: PROVIDER_POOL_ID_PATTERN,
+  });
+}
+
+function normalizeProviderPoolArray(value, fallback, fieldName, maximumLength) {
+  const source = value === undefined ? fallback : value;
+  if (!Array.isArray(source) || source.length > maximumLength) {
+    throw new Error(`${fieldName} 必须是长度不超过 ${maximumLength} 的数组`);
+  }
+  return source;
+}
+
+function isLoopbackHostname(hostname) {
+  const normalized = `${hostname || ""}`.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (normalized === "localhost") return true;
+  const ipVersion = isIP(normalized);
+  if (ipVersion === 4) {
+    return normalized.split(".", 1)[0] === "127";
+  }
+  return ipVersion === 6 && (
+    normalized === "::1" ||
+    normalized === "0:0:0:0:0:0:0:1"
+  );
+}
+
+function normalizeProviderBaseUrl(value, fieldName) {
+  const text = normalizeProviderPoolText(value, "", fieldName, { maximumLength: 2048 });
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new Error(`${fieldName} 必须是有效 URL`);
+  }
+  if (
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname)))
+  ) {
+    throw new Error(`${fieldName} 只允许 HTTPS 或 loopback HTTP，且不得包含凭据、query 或 fragment`);
+  }
+  parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+  return parsed.toString().replace(/\/$/, "");
+}
+
+function normalizeProviderCredential(value, fieldName) {
+  if (value === undefined) return null;
+  assertProviderPoolKeys(value, ["type", "api_key"], fieldName);
+  if (value.type !== "bearer") {
+    throw new Error(`${fieldName}.type 只支持 bearer`);
+  }
+  if (typeof value.api_key !== "string") {
+    throw new Error(`${fieldName}.api_key 必须是字符串`);
+  }
+  const apiKey = value.api_key.trim();
+  if (
+    apiKey.length === 0 ||
+    Buffer.byteLength(apiKey, "utf8") > PROVIDER_POOL_MAX_CREDENTIAL_BYTES ||
+    /[\u0000-\u001f\u007f]/.test(apiKey)
+  ) {
+    throw new Error(`${fieldName}.api_key 格式无效`);
+  }
+  return { type: "bearer", api_key: apiKey };
+}
+
+function normalizeProviderModelRouting(value, fieldName) {
+  const source = value === undefined ? {} : value;
+  assertProviderPoolKeys(source, ["unmapped_policy", "routes"], fieldName);
+  const unmappedPolicy = source.unmapped_policy === undefined
+    ? "passthrough"
+    : source.unmapped_policy;
+  if (unmappedPolicy !== "passthrough" && unmappedPolicy !== "strict") {
+    throw new Error(`${fieldName}.unmapped_policy 必须是 passthrough 或 strict`);
+  }
+  const routeSources = normalizeProviderPoolArray(
+    source.routes,
+    [],
+    `${fieldName}.routes`,
+    PROVIDER_POOL_MAX_ROUTES,
+  );
+  const routeIds = new Set();
+  const requestedModels = new Set();
+  const routes = routeSources.map((route, index) => {
+    const routeField = `${fieldName}.routes[${index}]`;
+    assertProviderPoolKeys(
+      route,
+      ["id", "requested_model", "routed_model"],
+      routeField,
+    );
+    const id = normalizeProviderPoolId(route.id, `${routeField}.id`);
+    const requestedModel = normalizeProviderPoolText(
+      route.requested_model,
+      "",
+      `${routeField}.requested_model`,
+    );
+    const routedModel = normalizeProviderPoolText(
+      route.routed_model,
+      "",
+      `${routeField}.routed_model`,
+    );
+    if (routeIds.has(id)) {
+      throw new Error(`${fieldName}.routes 的 id 必须唯一`);
+    }
+    if (requestedModels.has(requestedModel)) {
+      throw new Error(`${fieldName}.routes 的 requested_model 必须唯一`);
+    }
+    routeIds.add(id);
+    requestedModels.add(requestedModel);
+    return {
+      id,
+      requested_model: requestedModel,
+      routed_model: routedModel,
+    };
+  });
+  return { unmapped_policy: unmappedPolicy, routes };
+}
+
+function normalizeProviderPoolAccount(
+  value,
+  fieldName,
+  { allowStoredCredential = false, allowPublicCredentialMetadata = false } = {},
+) {
+  const allowedKeys = [
+    "id",
+    "name",
+    "enabled",
+    "max_concurrency",
+    "state_scope_id",
+  ];
+  if (allowStoredCredential) allowedKeys.push("credential");
+  if (allowPublicCredentialMetadata) {
+    allowedKeys.push("credential_configured", "credential_preview");
+  }
+  assertProviderPoolKeys(value, allowedKeys, fieldName);
+  const id = normalizeProviderPoolId(value.id, `${fieldName}.id`);
+  const name = normalizeProviderPoolText(value.name, id, `${fieldName}.name`, {
+    maximumLength: 128,
+  });
+  const enabled = normalizeProviderPoolBoolean(value.enabled, true, `${fieldName}.enabled`);
+  const maxConcurrency = normalizeProviderPoolInteger(
+    value.max_concurrency,
+    1,
+    1,
+    256,
+    `${fieldName}.max_concurrency`,
+  );
+  const stateScopeId = normalizeProviderPoolText(
+    value.state_scope_id,
+    id,
+    `${fieldName}.state_scope_id`,
+    { maximumLength: 128 },
+  );
+  if (
+    allowPublicCredentialMetadata &&
+    value.credential_configured !== undefined &&
+    typeof value.credential_configured !== "boolean"
+  ) {
+    throw new Error(`${fieldName}.credential_configured 必须是 boolean`);
+  }
+  if (
+    allowPublicCredentialMetadata &&
+    value.credential_preview !== undefined &&
+    value.credential_preview !== null &&
+    typeof value.credential_preview !== "string"
+  ) {
+    throw new Error(`${fieldName}.credential_preview 必须是字符串或 null`);
+  }
+  const account = {
+    id,
+    name,
+    enabled,
+    max_concurrency: maxConcurrency,
+    state_scope_id: stateScopeId,
+  };
+  if (allowStoredCredential) {
+    const credential = normalizeProviderCredential(value.credential, `${fieldName}.credential`);
+    if (credential) account.credential = credential;
+  }
+  return account;
+}
+
+function normalizeProviderPoolProvider(
+  value,
+  fieldName,
+  { allowStoredCredential = false, allowPublicCredentialMetadata = false } = {},
+) {
+  assertProviderPoolKeys(
+    value,
+    [
+      "id",
+      "name",
+      "enabled",
+      "base_url",
+      "priority",
+      "weight",
+      "max_concurrency",
+      "state_namespace",
+      "cooldown_mode",
+      "circuit_breaker_mode",
+      "responses_state_not_found_codes",
+      "model_routing",
+      "accounts",
+    ],
+    fieldName,
+  );
+  const id = normalizeProviderPoolId(value.id, `${fieldName}.id`);
+  const name = normalizeProviderPoolText(value.name, id, `${fieldName}.name`, {
+    maximumLength: 128,
+  });
+  const enabled = normalizeProviderPoolBoolean(value.enabled, true, `${fieldName}.enabled`);
+  const baseUrl = normalizeProviderBaseUrl(value.base_url, `${fieldName}.base_url`);
+  const priority = normalizeProviderPoolInteger(
+    value.priority,
+    100,
+    0,
+    100_000,
+    `${fieldName}.priority`,
+  );
+  const weight = normalizeProviderPoolInteger(
+    value.weight,
+    1,
+    1,
+    10_000,
+    `${fieldName}.weight`,
+  );
+  const maxConcurrency = normalizeProviderPoolInteger(
+    value.max_concurrency,
+    1,
+    1,
+    256,
+    `${fieldName}.max_concurrency`,
+  );
+  const stateNamespace = normalizeProviderPoolText(
+    value.state_namespace,
+    id,
+    `${fieldName}.state_namespace`,
+    { maximumLength: 128 },
+  );
+  const cooldownMode = value.cooldown_mode === undefined ? "inherit" : value.cooldown_mode;
+  if (cooldownMode !== "inherit" && cooldownMode !== "disabled") {
+    throw new Error(`${fieldName}.cooldown_mode 必须是 inherit 或 disabled`);
+  }
+  const circuitBreakerMode = value.circuit_breaker_mode === undefined
+    ? "inherit"
+    : value.circuit_breaker_mode;
+  if (circuitBreakerMode !== "inherit" && circuitBreakerMode !== "disabled") {
+    throw new Error(`${fieldName}.circuit_breaker_mode 必须是 inherit 或 disabled`);
+  }
+  const stateNotFoundCodes = normalizeProviderPoolArray(
+    value.responses_state_not_found_codes,
+    [],
+    `${fieldName}.responses_state_not_found_codes`,
+    64,
+  ).map((code, index) =>
+    normalizeProviderPoolText(
+      code,
+      "",
+      `${fieldName}.responses_state_not_found_codes[${index}]`,
+      { maximumLength: 128, pattern: PROVIDER_POOL_ERROR_CODE_PATTERN },
+    ),
+  );
+  if (new Set(stateNotFoundCodes).size !== stateNotFoundCodes.length) {
+    throw new Error(`${fieldName}.responses_state_not_found_codes 不得重复`);
+  }
+  const accountSources = normalizeProviderPoolArray(
+    value.accounts,
+    [],
+    `${fieldName}.accounts`,
+    PROVIDER_POOL_MAX_ACCOUNTS,
+  );
+  const accountIds = new Set();
+  const accounts = accountSources.map((account, index) => {
+    const normalized = normalizeProviderPoolAccount(
+      account,
+      `${fieldName}.accounts[${index}]`,
+      { allowStoredCredential, allowPublicCredentialMetadata },
+    );
+    if (accountIds.has(normalized.id)) {
+      throw new Error(`${fieldName}.accounts 的 id 必须唯一`);
+    }
+    accountIds.add(normalized.id);
+    return normalized;
+  });
+  return {
+    id,
+    name,
+    enabled,
+    base_url: baseUrl,
+    priority,
+    weight,
+    max_concurrency: maxConcurrency,
+    state_namespace: stateNamespace,
+    cooldown_mode: cooldownMode,
+    circuit_breaker_mode: circuitBreakerMode,
+    responses_state_not_found_codes: stateNotFoundCodes,
+    model_routing: normalizeProviderModelRouting(
+      value.model_routing,
+      `${fieldName}.model_routing`,
+    ),
+    accounts,
+  };
+}
+
+function validateProviderPoolEnabledCandidate(providerPool) {
+  if (!providerPool.enabled) return providerPool;
+  const hasDispatchableAccount = providerPool.providers.some(
+    (provider) => provider.enabled && provider.accounts.some(
+      (account) => account.enabled && typeof account.credential?.api_key === "string",
+    ),
+  );
+  if (!hasDispatchableAccount) {
+    throw new Error("provider_pool 开启时至少需要一个启用的供应商和已配置凭据的账号");
+  }
+  return providerPool;
+}
+
+function normalizeProviderPoolConfig(
+  value,
+  { allowStoredCredential = false, allowPublicCredentialMetadata = false } = {},
+) {
+  const defaults = createDefaultProviderPoolConfig();
+  const source = value === undefined ? {} : value;
+  assertProviderPoolKeys(
+    source,
+    [
+      "enabled",
+      "max_queued_requests",
+      "upstream_fetch_concurrency",
+      "selection",
+      "model_routing",
+      "cooldown",
+      "circuit_breaker",
+      "stateful_affinity",
+      "providers",
+    ],
+    "provider_pool",
+  );
+
+  const fetchConcurrency = source.upstream_fetch_concurrency === undefined
+    ? {}
+    : source.upstream_fetch_concurrency;
+  assertProviderPoolKeys(
+    fetchConcurrency,
+    ["enabled", "limit"],
+    "provider_pool.upstream_fetch_concurrency",
+  );
+  const selection = source.selection === undefined ? {} : source.selection;
+  assertProviderPoolKeys(
+    selection,
+    ["mode", "max_provider_switches_per_round", "max_provider_switches_per_request"],
+    "provider_pool.selection",
+  );
+  const selectionMode = selection.mode === undefined
+    ? defaults.selection.mode
+    : selection.mode;
+  if (selectionMode !== "priority_overflow" && selectionMode !== "weighted_share") {
+    throw new Error("provider_pool.selection.mode 必须是 priority_overflow 或 weighted_share");
+  }
+  const switchesPerRound = normalizeProviderPoolInteger(
+    selection.max_provider_switches_per_round,
+    defaults.selection.max_provider_switches_per_round,
+    0,
+    32,
+    "provider_pool.selection.max_provider_switches_per_round",
+  );
+  const switchesPerRequest = normalizeProviderPoolInteger(
+    selection.max_provider_switches_per_request,
+    defaults.selection.max_provider_switches_per_request,
+    0,
+    256,
+    "provider_pool.selection.max_provider_switches_per_request",
+  );
+  if (switchesPerRound > switchesPerRequest) {
+    throw new Error("provider_pool 的每轮切换上限不得大于每请求上限");
+  }
+
+  const modelRouting = source.model_routing === undefined ? {} : source.model_routing;
+  assertProviderPoolKeys(modelRouting, ["enabled"], "provider_pool.model_routing");
+  const cooldown = source.cooldown === undefined ? {} : source.cooldown;
+  assertProviderPoolKeys(
+    cooldown,
+    [
+      "enabled",
+      "default_429_ms",
+      "all_accounts_429_window_ms",
+      "capacity_ms",
+      "model_error_ms",
+      "retry_after_min_ms",
+      "retry_after_max_ms",
+    ],
+    "provider_pool.cooldown",
+  );
+  const normalizedCooldown = {
+    enabled: normalizeProviderPoolBoolean(
+      cooldown.enabled,
+      defaults.cooldown.enabled,
+      "provider_pool.cooldown.enabled",
+    ),
+    default_429_ms: normalizeProviderPoolInteger(
+      cooldown.default_429_ms,
+      defaults.cooldown.default_429_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.cooldown.default_429_ms",
+    ),
+    all_accounts_429_window_ms: normalizeProviderPoolInteger(
+      cooldown.all_accounts_429_window_ms,
+      defaults.cooldown.all_accounts_429_window_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.cooldown.all_accounts_429_window_ms",
+    ),
+    capacity_ms: normalizeProviderPoolInteger(
+      cooldown.capacity_ms,
+      defaults.cooldown.capacity_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.cooldown.capacity_ms",
+    ),
+    model_error_ms: normalizeProviderPoolInteger(
+      cooldown.model_error_ms,
+      defaults.cooldown.model_error_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.cooldown.model_error_ms",
+    ),
+    retry_after_min_ms: normalizeProviderPoolInteger(
+      cooldown.retry_after_min_ms,
+      defaults.cooldown.retry_after_min_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.cooldown.retry_after_min_ms",
+    ),
+    retry_after_max_ms: normalizeProviderPoolInteger(
+      cooldown.retry_after_max_ms,
+      defaults.cooldown.retry_after_max_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.cooldown.retry_after_max_ms",
+    ),
+  };
+  if (normalizedCooldown.retry_after_min_ms > normalizedCooldown.retry_after_max_ms) {
+    throw new Error("provider_pool.cooldown.retry_after_min_ms 不得大于 retry_after_max_ms");
+  }
+
+  const breaker = source.circuit_breaker === undefined ? {} : source.circuit_breaker;
+  assertProviderPoolKeys(
+    breaker,
+    [
+      "enabled",
+      "transport_failure_threshold",
+      "transport_window_ms",
+      "http_5xx_failure_threshold",
+      "http_5xx_window_ms",
+      "open_base_ms",
+      "open_max_ms",
+      "half_open_max_probes",
+      "recovery_successes_per_step",
+      "recovery_weight_steps_bps",
+    ],
+    "provider_pool.circuit_breaker",
+  );
+  const recoverySteps = normalizeProviderPoolArray(
+    breaker.recovery_weight_steps_bps,
+    defaults.circuit_breaker.recovery_weight_steps_bps,
+    "provider_pool.circuit_breaker.recovery_weight_steps_bps",
+    8,
+  ).map((step, index) =>
+    normalizeProviderPoolInteger(
+      step,
+      undefined,
+      1,
+      10_000,
+      `provider_pool.circuit_breaker.recovery_weight_steps_bps[${index}]`,
+    ),
+  );
+  if (
+    recoverySteps.length === 0 ||
+    recoverySteps[recoverySteps.length - 1] !== 10_000 ||
+    recoverySteps.some((step, index) => index > 0 && step <= recoverySteps[index - 1])
+  ) {
+    throw new Error("provider_pool.circuit_breaker.recovery_weight_steps_bps 必须严格递增并以 10000 结束");
+  }
+  const normalizedBreaker = {
+    enabled: normalizeProviderPoolBoolean(
+      breaker.enabled,
+      defaults.circuit_breaker.enabled,
+      "provider_pool.circuit_breaker.enabled",
+    ),
+    transport_failure_threshold: normalizeProviderPoolInteger(
+      breaker.transport_failure_threshold,
+      defaults.circuit_breaker.transport_failure_threshold,
+      1,
+      1000,
+      "provider_pool.circuit_breaker.transport_failure_threshold",
+    ),
+    transport_window_ms: normalizeProviderPoolInteger(
+      breaker.transport_window_ms,
+      defaults.circuit_breaker.transport_window_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.circuit_breaker.transport_window_ms",
+    ),
+    http_5xx_failure_threshold: normalizeProviderPoolInteger(
+      breaker.http_5xx_failure_threshold,
+      defaults.circuit_breaker.http_5xx_failure_threshold,
+      1,
+      1000,
+      "provider_pool.circuit_breaker.http_5xx_failure_threshold",
+    ),
+    http_5xx_window_ms: normalizeProviderPoolInteger(
+      breaker.http_5xx_window_ms,
+      defaults.circuit_breaker.http_5xx_window_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.circuit_breaker.http_5xx_window_ms",
+    ),
+    open_base_ms: normalizeProviderPoolInteger(
+      breaker.open_base_ms,
+      defaults.circuit_breaker.open_base_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.circuit_breaker.open_base_ms",
+    ),
+    open_max_ms: normalizeProviderPoolInteger(
+      breaker.open_max_ms,
+      defaults.circuit_breaker.open_max_ms,
+      1,
+      PROVIDER_POOL_MAX_TIMER_MS,
+      "provider_pool.circuit_breaker.open_max_ms",
+    ),
+    half_open_max_probes: normalizeProviderPoolInteger(
+      breaker.half_open_max_probes,
+      defaults.circuit_breaker.half_open_max_probes,
+      1,
+      1,
+      "provider_pool.circuit_breaker.half_open_max_probes",
+    ),
+    recovery_successes_per_step: normalizeProviderPoolInteger(
+      breaker.recovery_successes_per_step,
+      defaults.circuit_breaker.recovery_successes_per_step,
+      1,
+      1000,
+      "provider_pool.circuit_breaker.recovery_successes_per_step",
+    ),
+    recovery_weight_steps_bps: recoverySteps,
+  };
+  if (normalizedBreaker.open_base_ms > normalizedBreaker.open_max_ms) {
+    throw new Error("provider_pool.circuit_breaker.open_base_ms 不得大于 open_max_ms");
+  }
+
+  const affinity = source.stateful_affinity === undefined ? {} : source.stateful_affinity;
+  assertProviderPoolKeys(
+    affinity,
+    [
+      "enabled",
+      "max_entries",
+      "idle_ttl_ms",
+      "cleanup_interval_ms",
+      "miss_policy",
+      "preserve_previous_response_id",
+    ],
+    "provider_pool.stateful_affinity",
+  );
+  const missPolicy = affinity.miss_policy === undefined
+    ? defaults.stateful_affinity.miss_policy
+    : affinity.miss_policy;
+  if (missPolicy !== "discover_and_bind") {
+    throw new Error("provider_pool.stateful_affinity.miss_policy 只支持 discover_and_bind");
+  }
+  const preservePreviousResponseId = normalizeProviderPoolBoolean(
+    affinity.preserve_previous_response_id,
+    defaults.stateful_affinity.preserve_previous_response_id,
+    "provider_pool.stateful_affinity.preserve_previous_response_id",
+  );
+  if (!preservePreviousResponseId) {
+    throw new Error("provider_pool.stateful_affinity.preserve_previous_response_id 必须为 true");
+  }
+
+  const providerSources = normalizeProviderPoolArray(
+    source.providers,
+    [],
+    "provider_pool.providers",
+    PROVIDER_POOL_MAX_PROVIDERS,
+  );
+  const providerIds = new Set();
+  const providers = providerSources.map((provider, index) => {
+    const normalized = normalizeProviderPoolProvider(
+      provider,
+      `provider_pool.providers[${index}]`,
+      { allowStoredCredential, allowPublicCredentialMetadata },
+    );
+    if (providerIds.has(normalized.id)) {
+      throw new Error("provider_pool.providers 的 id 必须唯一");
+    }
+    providerIds.add(normalized.id);
+    return normalized;
+  });
+
+  const normalized = {
+    enabled: normalizeProviderPoolBoolean(
+      source.enabled,
+      defaults.enabled,
+      "provider_pool.enabled",
+    ),
+    max_queued_requests: normalizeProviderPoolInteger(
+      source.max_queued_requests,
+      defaults.max_queued_requests,
+      1,
+      PROVIDER_POOL_MAX_QUEUED_REQUESTS,
+      "provider_pool.max_queued_requests",
+    ),
+    upstream_fetch_concurrency: {
+      enabled: normalizeProviderPoolBoolean(
+        fetchConcurrency.enabled,
+        defaults.upstream_fetch_concurrency.enabled,
+        "provider_pool.upstream_fetch_concurrency.enabled",
+      ),
+      limit: normalizeProviderPoolInteger(
+        fetchConcurrency.limit,
+        defaults.upstream_fetch_concurrency.limit,
+        1,
+        256,
+        "provider_pool.upstream_fetch_concurrency.limit",
+      ),
+    },
+    selection: {
+      mode: selectionMode,
+      max_provider_switches_per_round: switchesPerRound,
+      max_provider_switches_per_request: switchesPerRequest,
+    },
+    model_routing: {
+      enabled: normalizeProviderPoolBoolean(
+        modelRouting.enabled,
+        defaults.model_routing.enabled,
+        "provider_pool.model_routing.enabled",
+      ),
+    },
+    cooldown: normalizedCooldown,
+    circuit_breaker: normalizedBreaker,
+    stateful_affinity: {
+      enabled: normalizeProviderPoolBoolean(
+        affinity.enabled,
+        defaults.stateful_affinity.enabled,
+        "provider_pool.stateful_affinity.enabled",
+      ),
+      max_entries: normalizeProviderPoolInteger(
+        affinity.max_entries,
+        defaults.stateful_affinity.max_entries,
+        1,
+        1_000_000,
+        "provider_pool.stateful_affinity.max_entries",
+      ),
+      idle_ttl_ms: normalizeProviderPoolInteger(
+        affinity.idle_ttl_ms,
+        defaults.stateful_affinity.idle_ttl_ms,
+        1000,
+        PROVIDER_POOL_MAX_TIMER_MS,
+        "provider_pool.stateful_affinity.idle_ttl_ms",
+      ),
+      cleanup_interval_ms: normalizeProviderPoolInteger(
+        affinity.cleanup_interval_ms,
+        defaults.stateful_affinity.cleanup_interval_ms,
+        1000,
+        PROVIDER_POOL_MAX_TIMER_MS,
+        "provider_pool.stateful_affinity.cleanup_interval_ms",
+      ),
+      miss_policy: missPolicy,
+      preserve_previous_response_id: preservePreviousResponseId,
+    },
+    providers,
+  };
+  return allowStoredCredential ? validateProviderPoolEnabledCandidate(normalized) : normalized;
+}
+
+function buildProviderPoolCredentialIndex(providerPool) {
+  const index = new Map();
+  for (const provider of providerPool?.providers || []) {
+    for (const account of provider.accounts || []) {
+      index.set(`${provider.id}\u0000${account.id}`, account.credential || null);
+    }
+  }
+  return index;
+}
+
+function normalizeCredentialOperation(value, index) {
+  const fieldName = `credential_ops[${index}]`;
+  assertProviderPoolKeys(value, ["provider_id", "account_id", "op", "value"], fieldName);
+  const providerId = normalizeProviderPoolId(value.provider_id, `${fieldName}.provider_id`);
+  const accountId = normalizeProviderPoolId(value.account_id, `${fieldName}.account_id`);
+  if (!new Set(["keep", "replace", "clear"]).has(value.op)) {
+    throw new Error(`${fieldName}.op 必须是 keep、replace 或 clear`);
+  }
+  const hasValue = Object.hasOwn(value, "value");
+  if (value.op === "replace") {
+    if (!hasValue || typeof value.value !== "string") {
+      throw new Error(`${fieldName}.replace 必须携带字符串 value`);
+    }
+    const credential = normalizeProviderCredential(
+      { type: "bearer", api_key: value.value },
+      fieldName,
+    );
+    return { providerId, accountId, op: value.op, credential };
+  }
+  if (hasValue) {
+    throw new Error(`${fieldName}.${value.op} 不得携带 value`);
+  }
+  return { providerId, accountId, op: value.op, credential: null };
+}
+
+function buildManagedProviderPoolConfig(currentProviderPool, publicSnapshot, credentialOps) {
+  if (!Array.isArray(credentialOps)) {
+    throw new Error("provider_pool 更新必须携带 credential_ops 数组");
+  }
+  const candidate = normalizeProviderPoolConfig(publicSnapshot, {
+    allowPublicCredentialMetadata: true,
+  });
+  const previousCredentials = buildProviderPoolCredentialIndex(currentProviderPool);
+  const operations = new Map();
+  for (const [index, rawOperation] of credentialOps.entries()) {
+    const operation = normalizeCredentialOperation(rawOperation, index);
+    const key = `${operation.providerId}\u0000${operation.accountId}`;
+    if (operations.has(key)) {
+      throw new Error("同一 provider/account 的 credential op 不得重复");
+    }
+    operations.set(key, operation);
+  }
+
+  let accountCount = 0;
+  for (const provider of candidate.providers) {
+    for (const account of provider.accounts) {
+      accountCount += 1;
+      const key = `${provider.id}\u0000${account.id}`;
+      const operation = operations.get(key);
+      if (!operation) {
+        throw new Error(`credential_ops 缺少 ${provider.id}/${account.id}`);
+      }
+      const credential = operation.op === "keep"
+        ? previousCredentials.get(key)
+        : operation.op === "replace"
+          ? operation.credential
+          : null;
+      if (credential) {
+        account.credential = { ...credential };
+      }
+    }
+  }
+  if (operations.size !== accountCount) {
+    throw new Error("credential_ops 包含 provider_pool 中不存在的账号");
+  }
+  return validateProviderPoolEnabledCandidate(candidate);
+}
+
+function buildCredentialPreview(apiKey) {
+  const suffix = `${apiKey || ""}`.slice(-4).padStart(4, "*");
+  return `****${suffix}`;
+}
+
+function toPublicConfig(config) {
+  const publicConfig = JSON.parse(JSON.stringify(config || {}));
+  const rawProviders = config?.provider_pool?.providers || [];
+  const publicProviders = publicConfig?.provider_pool?.providers || [];
+  for (let providerIndex = 0; providerIndex < publicProviders.length; providerIndex += 1) {
+    const rawAccounts = rawProviders[providerIndex]?.accounts || [];
+    const publicAccounts = publicProviders[providerIndex]?.accounts || [];
+    for (let accountIndex = 0; accountIndex < publicAccounts.length; accountIndex += 1) {
+      const rawCredential = rawAccounts[accountIndex]?.credential;
+      delete publicAccounts[accountIndex].credential;
+      publicAccounts[accountIndex].credential_configured = Boolean(rawCredential?.api_key);
+      publicAccounts[accountIndex].credential_preview = rawCredential?.api_key
+        ? buildCredentialPreview(rawCredential.api_key)
+        : null;
+    }
+  }
+  return publicConfig;
+}
+
+function normalizeConfigSchemaVersion(value) {
+  if (value === undefined) return CONFIG_SCHEMA_VERSION;
+  if (value !== CONFIG_SCHEMA_VERSION) {
+    throw new Error(`config_schema_version 只支持 ${CONFIG_SCHEMA_VERSION}`);
+  }
+  return value;
+}
+
+function normalizeConfigRevision(value) {
+  if (value === undefined) return INITIAL_CONFIG_REVISION;
+  if (!Number.isSafeInteger(value) || value < INITIAL_CONFIG_REVISION) {
+    throw new Error("config_revision 必须是正整数");
+  }
+  return value;
+}
+
+function assertProviderPoolDeploymentBoundary(config) {
+  if (config.provider_pool?.enabled && !isLoopbackHostname(config.listen_host)) {
+    throw new Error("provider_pool 开启时当前版本只允许 loopback listen_host");
+  }
+}
+
 function normalizeGuardRetryAttempts(value) {
   const text = `${value ?? ""}`.trim();
   if (text === "") {
@@ -969,6 +2025,301 @@ function normalizeGuardRetryAttempts(value) {
     throw new Error("guard_retry_attempts 必须是大于等于 0 的整数");
   }
   return parsed;
+}
+
+function normalizeBoundedObservabilityInteger(value, fallback, minimum, maximum) {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function normalizeObservabilityConfig(input = {}) {
+  const defaults = DEFAULT_CONFIG.observability;
+  const source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const analytics = source.analytics && typeof source.analytics === "object" ? source.analytics : {};
+  const interceptErrors =
+    source.intercept_errors && typeof source.intercept_errors === "object"
+      ? source.intercept_errors
+      : {};
+  const logs = source.logs && typeof source.logs === "object" ? source.logs : {};
+  const persistenceMode = source.persistence_mode === "audit" ? "audit" : "lightweight";
+  const maxLogFileBytes = normalizeBoundedObservabilityInteger(
+    logs.max_file_bytes,
+    defaults.logs.max_file_bytes,
+    64 * 1024,
+    512 * 1024 * 1024,
+  );
+  const logRetentionMaxBytes = normalizeBoundedObservabilityInteger(
+    logs.retention_max_bytes,
+    defaults.logs.retention_max_bytes,
+    128 * 1024,
+    2 * 1024 * 1024 * 1024,
+  );
+  const logQueueMaxBytes = normalizeBoundedObservabilityInteger(
+    logs.queue_max_bytes,
+    defaults.logs.queue_max_bytes,
+    64 * 1024,
+    LOG_WRITE_QUEUE_CONFIG_MAX_BYTES,
+  );
+  const logFlushByteThreshold = normalizeBoundedObservabilityInteger(
+    logs.flush_byte_threshold,
+    defaults.logs.flush_byte_threshold,
+    1024,
+    LOG_FLUSH_BYTE_THRESHOLD_MAX_BYTES,
+  );
+  const logFlushMaxDelayMs = normalizeBoundedObservabilityInteger(
+    logs.flush_max_delay_ms,
+    LOG_FLUSH_MAX_DELAY_MS,
+    50,
+    10 * 1000,
+  );
+  return {
+    persistence_mode: persistenceMode,
+    analytics: {
+      flush_sample_threshold: normalizeBoundedObservabilityInteger(
+        analytics.flush_sample_threshold,
+        defaults.analytics.flush_sample_threshold,
+        1,
+        10000,
+      ),
+      flush_byte_threshold: normalizeBoundedObservabilityInteger(
+        analytics.flush_byte_threshold,
+        defaults.analytics.flush_byte_threshold,
+        64 * 1024,
+        128 * 1024 * 1024,
+      ),
+      flush_max_delay_ms: normalizeBoundedObservabilityInteger(
+        analytics.flush_max_delay_ms,
+        defaults.analytics.flush_max_delay_ms,
+        100,
+        60 * 1000,
+      ),
+      memory_limit_bytes: normalizeBoundedObservabilityInteger(
+        analytics.memory_limit_bytes,
+        defaults.analytics.memory_limit_bytes,
+        1024 * 1024,
+        256 * 1024 * 1024,
+      ),
+    },
+    intercept_errors: {
+      flush_record_threshold: normalizeBoundedObservabilityInteger(
+        interceptErrors.flush_record_threshold,
+        defaults.intercept_errors.flush_record_threshold,
+        1,
+        1000,
+      ),
+      flush_byte_threshold: normalizeBoundedObservabilityInteger(
+        interceptErrors.flush_byte_threshold,
+        defaults.intercept_errors.flush_byte_threshold,
+        16 * 1024,
+        32 * 1024 * 1024,
+      ),
+      flush_max_delay_ms: normalizeBoundedObservabilityInteger(
+        interceptErrors.flush_max_delay_ms,
+        defaults.intercept_errors.flush_max_delay_ms,
+        100,
+        60 * 1000,
+      ),
+      memory_limit_bytes: normalizeBoundedObservabilityInteger(
+        interceptErrors.memory_limit_bytes,
+        defaults.intercept_errors.memory_limit_bytes,
+        256 * 1024,
+        64 * 1024 * 1024,
+      ),
+    },
+    logs: {
+      // 活跃日志也属于总保留容量，不能单独突破 retention 上限。
+      max_file_bytes: Math.min(maxLogFileBytes, logRetentionMaxBytes),
+      retention_max_bytes: logRetentionMaxBytes,
+      queue_max_bytes: logQueueMaxBytes,
+      // 单批写入不能比队列或单日志文件还大，否则批次无法进入队列或会写穿空文件。
+      flush_byte_threshold: Math.min(
+        logFlushByteThreshold,
+        logQueueMaxBytes,
+        maxLogFileBytes,
+        logRetentionMaxBytes,
+      ),
+      flush_max_delay_ms: logFlushMaxDelayMs,
+    },
+  };
+}
+
+function assertEditableObservabilityObject(value, fieldName) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${fieldName} 必须是对象`);
+  }
+}
+
+function assertEditableObservabilityFields(value, fieldName, allowedFields) {
+  for (const key of Object.keys(value)) {
+    if (!allowedFields.has(key)) {
+      throw new Error(`${fieldName}.${key} 不是可编辑配置项`);
+    }
+  }
+}
+
+function normalizeEditableObservabilityInteger(value, fieldName, minimum, maximum) {
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`${fieldName} 必须是 ${minimum}-${maximum} 的整数`);
+  }
+  return value;
+}
+
+/**
+ * 管理页保存时必须显式拒绝无效观测阈值，不能沿用启动加载时的静默回退策略。
+ * 启动加载仍使用 normalizeObservabilityConfig，以兼容已有的手工配置文件。
+ */
+function normalizeEditableObservabilityConfig(currentObservability, patch) {
+  assertEditableObservabilityObject(patch, "observability");
+  const current = normalizeObservabilityConfig(currentObservability);
+  const next = {
+    persistence_mode: current.persistence_mode,
+    analytics: { ...current.analytics },
+    intercept_errors: { ...current.intercept_errors },
+    logs: { ...current.logs },
+  };
+  const groups = [
+    [
+      "analytics",
+      new Set([
+        "flush_sample_threshold",
+        "flush_byte_threshold",
+        "flush_max_delay_ms",
+        "memory_limit_bytes",
+      ]),
+    ],
+    [
+      "intercept_errors",
+      new Set([
+        "flush_record_threshold",
+        "flush_byte_threshold",
+        "flush_max_delay_ms",
+        "memory_limit_bytes",
+      ]),
+    ],
+    [
+      "logs",
+      new Set([
+        "max_file_bytes",
+        "retention_max_bytes",
+        "queue_max_bytes",
+        "flush_byte_threshold",
+        "flush_max_delay_ms",
+      ]),
+    ],
+  ];
+  const allowedTopLevelFields = new Set(["persistence_mode", ...groups.map(([name]) => name)]);
+  assertEditableObservabilityFields(patch, "observability", allowedTopLevelFields);
+
+  if (patch.persistence_mode !== undefined) {
+    if (patch.persistence_mode !== "lightweight" && patch.persistence_mode !== "audit") {
+      throw new Error("observability.persistence_mode 必须是 lightweight 或 audit");
+    }
+    next.persistence_mode = patch.persistence_mode;
+  }
+
+  for (const [groupName, allowedFields] of groups) {
+    const groupPatch = patch[groupName];
+    if (groupPatch === undefined) {
+      continue;
+    }
+    assertEditableObservabilityObject(groupPatch, `observability.${groupName}`);
+    assertEditableObservabilityFields(groupPatch, `observability.${groupName}`, allowedFields);
+    Object.assign(next[groupName], groupPatch);
+  }
+
+  next.analytics.flush_sample_threshold = normalizeEditableObservabilityInteger(
+    next.analytics.flush_sample_threshold,
+    "observability.analytics.flush_sample_threshold",
+    1,
+    10000,
+  );
+  next.analytics.flush_byte_threshold = normalizeEditableObservabilityInteger(
+    next.analytics.flush_byte_threshold,
+    "observability.analytics.flush_byte_threshold",
+    64 * 1024,
+    128 * 1024 * 1024,
+  );
+  next.analytics.flush_max_delay_ms = normalizeEditableObservabilityInteger(
+    next.analytics.flush_max_delay_ms,
+    "observability.analytics.flush_max_delay_ms",
+    100,
+    60 * 1000,
+  );
+  next.analytics.memory_limit_bytes = normalizeEditableObservabilityInteger(
+    next.analytics.memory_limit_bytes,
+    "observability.analytics.memory_limit_bytes",
+    1024 * 1024,
+    256 * 1024 * 1024,
+  );
+  next.intercept_errors.flush_record_threshold = normalizeEditableObservabilityInteger(
+    next.intercept_errors.flush_record_threshold,
+    "observability.intercept_errors.flush_record_threshold",
+    1,
+    1000,
+  );
+  next.intercept_errors.flush_byte_threshold = normalizeEditableObservabilityInteger(
+    next.intercept_errors.flush_byte_threshold,
+    "observability.intercept_errors.flush_byte_threshold",
+    16 * 1024,
+    32 * 1024 * 1024,
+  );
+  next.intercept_errors.flush_max_delay_ms = normalizeEditableObservabilityInteger(
+    next.intercept_errors.flush_max_delay_ms,
+    "observability.intercept_errors.flush_max_delay_ms",
+    100,
+    60 * 1000,
+  );
+  next.intercept_errors.memory_limit_bytes = normalizeEditableObservabilityInteger(
+    next.intercept_errors.memory_limit_bytes,
+    "observability.intercept_errors.memory_limit_bytes",
+    256 * 1024,
+    64 * 1024 * 1024,
+  );
+  next.logs.max_file_bytes = normalizeEditableObservabilityInteger(
+    next.logs.max_file_bytes,
+    "observability.logs.max_file_bytes",
+    64 * 1024,
+    512 * 1024 * 1024,
+  );
+  next.logs.retention_max_bytes = normalizeEditableObservabilityInteger(
+    next.logs.retention_max_bytes,
+    "observability.logs.retention_max_bytes",
+    128 * 1024,
+    2 * 1024 * 1024 * 1024,
+  );
+  next.logs.queue_max_bytes = normalizeEditableObservabilityInteger(
+    next.logs.queue_max_bytes,
+    "observability.logs.queue_max_bytes",
+    64 * 1024,
+    LOG_WRITE_QUEUE_CONFIG_MAX_BYTES,
+  );
+  next.logs.flush_byte_threshold = normalizeEditableObservabilityInteger(
+    next.logs.flush_byte_threshold,
+    "observability.logs.flush_byte_threshold",
+    1024,
+    LOG_FLUSH_BYTE_THRESHOLD_MAX_BYTES,
+  );
+  next.logs.flush_max_delay_ms = normalizeEditableObservabilityInteger(
+    next.logs.flush_max_delay_ms,
+    "observability.logs.flush_max_delay_ms",
+    50,
+    10 * 1000,
+  );
+  if (next.logs.max_file_bytes > next.logs.retention_max_bytes) {
+    throw new Error("observability.logs.max_file_bytes 不能大于 retention_max_bytes");
+  }
+  const maxLogFlushBytes = Math.min(
+    next.logs.max_file_bytes,
+    next.logs.retention_max_bytes,
+    next.logs.queue_max_bytes,
+  );
+  if (next.logs.flush_byte_threshold > maxLogFlushBytes) {
+    throw new Error("observability.logs.flush_byte_threshold 不能大于日志文件、保留容量或队列容量");
+  }
+  return normalizeObservabilityConfig(next);
 }
 
 function normalizeUpstreamErrorAction(value, fallback) {
@@ -1013,7 +2364,7 @@ function normalizeRetryPolicyConfig(input, fallback, fieldName) {
   }
   const source = input || {};
   const defaults = fallback || {
-    enabled: false,
+    enabled: true,
     max_retries: RETRY_POLICY_DEFAULT_MAX_RETRIES,
     interval_ms: RETRY_POLICY_DEFAULT_INTERVAL_MS,
   };
@@ -1299,21 +2650,54 @@ function parseSseBlock(block) {
   if (lines.length > 0) {
     lines[0] = lines[0].replace(/^\uFEFF/, "");
   }
+  const eventType = lines
+    .filter((line) => line.startsWith("event:"))
+    .map((line) => line.replace(/^event:\s?/, "").trim())
+    .filter(Boolean)
+    .at(-1) || null;
   const dataLines = lines
     .filter((line) => line.startsWith("data:"))
     .map((line) => line.replace(/^data:\s?/, ""));
   if (dataLines.length === 0) {
-    return { recognized: false, payload: null };
+    const complete = lines.every((line) =>
+      SSE_FIELD_PREFIXES.some((prefix) => line.startsWith(prefix)),
+    );
+    return { recognized: false, payload: null, done: false, eventType, complete };
   }
   const payloadText = dataLines.join("\n");
   if (payloadText === "[DONE]") {
-    return { recognized: true, payload: null };
+    return { recognized: true, payload: null, done: true, eventType, complete: true };
   }
   try {
-    return { recognized: true, payload: JSON.parse(payloadText) };
+    const parsedPayload = JSON.parse(payloadText);
+    const payload =
+      eventType &&
+      parsedPayload &&
+      typeof parsedPayload === "object" &&
+      !Array.isArray(parsedPayload) &&
+      (typeof parsedPayload.type !== "string" || parsedPayload.type.length === 0)
+        ? { ...parsedPayload, type: eventType }
+        : parsedPayload;
+    return { recognized: true, payload, done: false, eventType, complete: true };
   } catch {
-    return { recognized: false, payload: null };
+    return { recognized: false, payload: null, done: false, eventType, complete: false };
   }
+}
+
+function createSseInspectionState(sseLike = false) {
+  return {
+    buffer: Buffer.alloc(0),
+    bom_pending: true,
+    bom_removed_count: 0,
+    discarding_oversized_event: false,
+    oversized_candidate_event_count: 0,
+    oversized_event_count: 0,
+    sse_candidate: sseLike,
+    sse_like: sseLike,
+    unrecognized_event_count: 0,
+    saw_done: false,
+    eof_incomplete: false,
+  };
 }
 
 const SSE_FIELD_PREFIXES = ["data:", "event:", "id:", "retry:", ":"];
@@ -1421,6 +2805,9 @@ function parseSsePayloads(state, chunk) {
       } else {
         state.unrecognized_event_count += 1;
       }
+      if (parsedBlock.done) {
+        state.saw_done = true;
+      }
       if (parsedBlock.payload) {
         payloads.push(parsedBlock.payload);
       }
@@ -1453,8 +2840,10 @@ function parseSsePayloads(state, chunk) {
   return payloads;
 }
 
-function flushSsePayloads(state) {
+function flushSsePayloads(state, options = {}) {
+  const endOfStream = options.endOfStream === true;
   if (state.discarding_oversized_event) {
+    if (endOfStream) state.eof_incomplete = true;
     return [];
   }
   const payloads = [];
@@ -1471,12 +2860,121 @@ function flushSsePayloads(state) {
     } else {
       state.unrecognized_event_count += 1;
     }
+    if (parsedBlock.done) {
+      state.saw_done = true;
+    }
     if (parsedBlock.payload) {
       payloads.push(parsedBlock.payload);
     }
     refreshSseCandidateState(state);
   }
+  if (endOfStream && state.buffer.length > 0) {
+    const tail = Buffer.from(state.buffer);
+    const tailText = tail.toString("utf8").replace(/^\uFEFF/, "");
+    if (tailText.trim().length === 0) {
+      state.buffer = Buffer.alloc(0);
+    } else {
+      const parsedBlock = parseSseBlock(tail);
+      if (!parsedBlock.complete) {
+        state.eof_incomplete = true;
+      } else {
+        state.buffer = Buffer.alloc(0);
+        if (parsedBlock.recognized) {
+          state.sse_like = true;
+        }
+        if (parsedBlock.done) {
+          state.saw_done = true;
+        }
+        if (parsedBlock.payload) {
+          payloads.push(parsedBlock.payload);
+        }
+        refreshSseCandidateState(state);
+      }
+    }
+  }
   return payloads;
+}
+
+function createResponsesSseTerminalState() {
+  return {
+    sawResponseCompleted: false,
+    sawResponseFailed: false,
+    sawResponseIncomplete: false,
+  };
+}
+
+function observeResponsesSseTerminalPayload(state, payload) {
+  const eventType = typeof payload?.type === "string" ? payload.type : null;
+  const responseStatus =
+    typeof payload?.response?.status === "string"
+      ? payload.response.status
+      : typeof payload?.status === "string"
+        ? payload.status
+        : null;
+  if (eventType === "response.completed") {
+    state.sawResponseCompleted = true;
+  }
+  if (
+    eventType === "response.failed" ||
+    eventType === "error" ||
+    responseStatus === "failed"
+  ) {
+    state.sawResponseFailed = true;
+  }
+  if (eventType === "response.incomplete" || responseStatus === "incomplete") {
+    state.sawResponseIncomplete = true;
+  }
+}
+
+function hasExplicitResponseFailureSemantics(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return false;
+  }
+  const type = typeof payload.type === "string" ? payload.type.trim().toLowerCase() : "";
+  if ([
+    "error",
+    "response.failed",
+    "response.incomplete",
+    "response.cancelled",
+    "response.canceled",
+  ].includes(type)) {
+    return true;
+  }
+  for (const value of [payload.status, payload.response?.status]) {
+    const status = typeof value === "string" ? value.trim().toLowerCase() : "";
+    if (["error", "failed", "incomplete", "cancelled", "canceled"].includes(status)) {
+      return true;
+    }
+  }
+  return Boolean(payload.error || payload.response?.error);
+}
+
+function isSuccessfulResponsesNonStreamPayload(payload) {
+  return Boolean(
+    payload &&
+    typeof payload === "object" &&
+    !Array.isArray(payload) &&
+    !hasExplicitResponseFailureSemantics(payload)
+  );
+}
+
+function isCleanSuccessfulResponsesSse({
+  status,
+  terminalState,
+  inspectionState,
+  clientAborted,
+}) {
+  return Boolean(
+    status >= 200 &&
+    status < 300 &&
+    terminalState?.sawResponseCompleted &&
+    !terminalState?.sawResponseFailed &&
+    !terminalState?.sawResponseIncomplete &&
+    !inspectionState?.eof_incomplete &&
+    !inspectionState?.discarding_oversized_event &&
+    inspectionState?.buffer?.length === 0 &&
+    !clientAborted
+  );
 }
 
 function padDatePart(value) {
@@ -1690,6 +3188,19 @@ function createReasoningBehaviorState() {
     next_export_job_sequence: 1,
     recent_samples: [],
     daily_buffers: new Map(),
+    daily_inflight_batches: new Map(),
+    daily_cache: new Map(),
+    daily_cache_bytes: new Map(),
+    daily_cache_bytes_total: 0,
+    daily_loaded: new Set(),
+    daily_load_promises: new Map(),
+    daily_write_queues: new Map(),
+    daily_buffer_bytes: new Map(),
+    buffered_bytes_total: 0,
+    dropped_sample_count: 0,
+    last_memory_warning_at_ms: 0,
+    flush_retry_timers: new Map(),
+    flush_retry_delays: new Map(),
     flush_timers: new Map(),
     export_jobs: new Map(),
     last_flush_at: null,
@@ -1707,6 +3218,7 @@ function createHistoricalImportState() {
 
 function createInterceptErrorStore() {
   return {
+    persistence_enabled: true,
     records: [],
     records_by_attempt_id: new Map(),
     generation: 0,
@@ -1714,11 +3226,27 @@ function createInterceptErrorStore() {
     write_queue: Promise.resolve(),
     write_scheduled: false,
     write_requested: false,
+    pending_record_count: 0,
+    pending_byte_count: 0,
+    write_timer: null,
+    retry_timer: null,
+    retry_delay_ms: 0,
     last_persisted_at: null,
     last_error_at: null,
     degraded: false,
     pruned_records: 0,
+    memory_limited_records: 0,
+    memory_bytes: 0,
   };
+}
+
+function getInterceptErrorPersistenceLimits(runtime) {
+  return runtime.config?.observability?.intercept_errors ||
+    DEFAULT_CONFIG.observability.intercept_errors;
+}
+
+function isInterceptErrorPersistenceEnabled(runtime) {
+  return shouldPersistObservability(runtime);
 }
 
 function nextReasoningSampleId(state) {
@@ -1970,29 +3498,26 @@ function buildInterceptErrorContentPreview(bodyBuffer, contentType, totalBytes =
   });
 }
 
-// 流式策略错误只保留前缀，避免为了观测错误正文额外拼接整条上游流。
-function buildInterceptErrorStreamContentPreview(chunks, contentType) {
-  let totalBytes = 0;
-  let capturedBytes = 0;
-  const capturedChunks = [];
-  for (const chunk of Array.isArray(chunks) ? chunks : []) {
-    if (!Buffer.isBuffer(chunk)) {
-      continue;
-    }
-    totalBytes += chunk.length;
-    const remaining = REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES - capturedBytes;
-    if (remaining <= 0) {
-      continue;
-    }
-    const captured = Buffer.from(chunk.subarray(0, remaining));
-    capturedChunks.push(captured);
-    capturedBytes += captured.length;
+// 流式策略错误只保留触发策略的事件，不把同一流前面的正常输出写入错误库。
+function buildInterceptErrorStreamContentPreview(contentType, errorPayload) {
+  const errorText = typeof errorPayload === "string"
+    ? errorPayload
+    : errorPayload && typeof errorPayload === "object"
+      ? JSON.stringify(errorPayload)
+      : "";
+  if (!errorText) {
+    return null;
   }
-  return buildInterceptErrorContentPreview(
-    Buffer.concat(capturedChunks, capturedBytes),
-    contentType,
-    totalBytes,
+  const encodedError = Buffer.from(errorText, "utf8");
+  const capturedError = encodedError.subarray(
+    0,
+    Math.min(encodedError.length, REQUEST_LINK_CONTENT_PREVIEW_LIMIT_BYTES),
   );
+  return buildRequestLinkContentPreview(capturedError, {
+    contentType: contentType || "application/json; charset=utf-8",
+    totalBytes: encodedError.length,
+    complete: true,
+  });
 }
 
 function normalizeUpstreamErrorDiscriminator(value) {
@@ -2653,7 +4178,11 @@ function handleAttemptLatencyTimeout({
     finalizeModelInsights(monitor, pathname, modelContext, errorPayload);
   }
   if (!blockedResponseAlreadyRecorded) {
-    recordBlockedResponse(monitor, reasoningSample.is_streaming ? "stream" : "non-stream");
+    recordBlockedResponse(
+      monitor,
+      reasoningSample.is_streaming ? "stream" : "non-stream",
+      "timeout",
+    );
   }
 
   const failureSummary = buildFailureSummary(
@@ -2712,7 +4241,9 @@ function handleAttemptLatencyTimeout({
 
 function buildReasoningBehaviorAttemptSample(runtime, requestTracking, attemptIndex, requestIsStream) {
   const startedAtMs = Date.now();
-  const requestModel = normalizeNonEmptyString(requestTracking?.requestJson?.model);
+  const requestModel =
+    normalizeNonEmptyString(requestTracking?.requested_model) ||
+    normalizeNonEmptyString(requestTracking?.requestJson?.model);
   const localConfigModel = normalizeNonEmptyString(requestTracking?.localConfigModel);
   const effectiveLocalModel = requestModel || localConfigModel;
   return {
@@ -2809,6 +4340,23 @@ function buildReasoningBehaviorAttemptSample(runtime, requestTracking, attemptIn
     upstream_model: null,
     stream_model: null,
     final_response_model: null,
+    provider_id: null,
+    account_id: null,
+    route_id: null,
+    config_revision: null,
+    requested_model: requestModel,
+    routed_model: null,
+    observed_model: null,
+    observed_models: [],
+    selection_mode: null,
+    selection_reason: null,
+    switch_index: null,
+    health_before: null,
+    health_after: null,
+    half_open_probe: null,
+    lease_acquired_at_ms: null,
+    lease_released_at_ms: null,
+    delivery_committed: false,
     system_fingerprint: null,
     service_tier: null,
     failure_summary: null,
@@ -2821,6 +4369,11 @@ function applyModelContextToReasoningSample(sample, modelContext) {
   sample.upstream_model = modelContext?.upstreamModel || sample.upstream_model;
   sample.stream_model = modelContext?.streamModel || sample.stream_model;
   sample.final_response_model = modelContext?.finalResponseModel || sample.final_response_model;
+  const observedModels = modelContext?.observedModels instanceof Set
+    ? [...modelContext.observedModels]
+    : [];
+  sample.observed_models = observedModels;
+  sample.observed_model = modelContext?.lastObservedModel || observedModels.at(-1) || null;
   sample.system_fingerprint = modelContext?.systemFingerprint || sample.system_fingerprint;
   sample.service_tier = modelContext?.serviceTier || sample.service_tier;
 }
@@ -3032,7 +4585,8 @@ function clonePlainSample(sample) {
         ? sample.request_payload_excerpt
         : redactEncryptedContentText(sample.request_payload_excerpt),
     failure_summary: sample.failure_summary ? { ...sample.failure_summary } : null,
-    upstream_error_content: cloneRequestLinkContentPreview(sample.upstream_error_content),
+    // 上游错误正文只允许进入独立拦截错误 store，不进入 analytics 日文件或近期样本。
+    upstream_error_content: null,
     event_type_counts: { ...(sample.event_type_counts || {}) },
     response_item_type_counts: { ...(sample.response_item_type_counts || {}) },
     evidence_log_seq_range: sample.evidence_log_seq_range
@@ -3387,6 +4941,9 @@ function buildReasoningBehaviorMetadata(runtime) {
     analytics_state_root: runtime?.paths?.analyticsRoot || null,
     analytics_last_flush_at: runtime?.reasoningBehavior?.last_flush_at || null,
     analytics_last_flush_error: runtime?.reasoningBehavior?.last_flush_error || null,
+    analytics_persistence_mode: runtime?.config?.observability?.persistence_mode || "lightweight",
+    analytics_buffered_bytes: runtime?.reasoningBehavior?.buffered_bytes_total || 0,
+    analytics_dropped_samples: runtime?.reasoningBehavior?.dropped_sample_count || 0,
   };
 }
 
@@ -3528,6 +5085,10 @@ async function readReasoningBehaviorSamplesByDateKey(runtime, dateKey) {
   const combinedSamples = [];
   const fileSamples = await readReasoningBehaviorDayFile(runtime, dateKey);
   combinedSamples.push(...fileSamples);
+  const cachedSamples = runtime.reasoningBehavior.daily_cache.get(dateKey) || [];
+  combinedSamples.push(...cachedSamples);
+  const inflightSamples = runtime.reasoningBehavior.daily_inflight_batches.get(dateKey)?.samples || [];
+  combinedSamples.push(...inflightSamples);
   const bufferedSamples = runtime.reasoningBehavior.daily_buffers.get(dateKey) || [];
   combinedSamples.push(...bufferedSamples);
   return mergeSamplesById(combinedSamples);
@@ -3592,67 +5153,388 @@ function buildReasoningBehaviorDayFilePath(runtime, dateKey) {
   return path.join(runtime.paths.analyticsRoot, `reasoning-behavior-${dateKey}.json`);
 }
 
-async function readReasoningBehaviorDayFile(runtime, dateKey) {
-  const filePath = buildReasoningBehaviorDayFilePath(runtime, dateKey);
-  const payload = await readOptionalJson(filePath);
-  const samples = Array.isArray(payload?.samples) ? payload.samples : [];
-  return samples;
+function cacheReasoningBehaviorDaySamples(runtime, dateKey, samples) {
+  const state = runtime.reasoningBehavior;
+  const previousBytes = state.daily_cache_bytes.get(dateKey) || 0;
+  state.daily_cache_bytes_total = Math.max(0, state.daily_cache_bytes_total - previousBytes);
+  state.daily_cache.delete(dateKey);
+  state.daily_cache_bytes.delete(dateKey);
+  state.daily_loaded.delete(dateKey);
+
+  const cacheLimit = Math.max(
+    1024 * 1024,
+    Number(runtime.config?.observability?.analytics?.memory_limit_bytes) || 0,
+  );
+  if (!Array.isArray(samples)) {
+    return;
+  }
+  let serializedSamples;
+  try {
+    serializedSamples = JSON.stringify(samples);
+  } catch {
+    return;
+  }
+  if (typeof serializedSamples !== "string") {
+    return;
+  }
+  const cacheBytes = Buffer.byteLength(serializedSamples, "utf8");
+  if (cacheBytes > cacheLimit) {
+    return;
+  }
+  state.daily_cache.set(dateKey, samples);
+  state.daily_cache_bytes.set(dateKey, cacheBytes);
+  state.daily_loaded.add(dateKey);
+  state.daily_cache_bytes_total += cacheBytes;
+  while (state.daily_cache_bytes_total > cacheLimit && state.daily_cache.size > 1) {
+    const oldestDateKey = state.daily_cache.keys().next().value;
+    if (!oldestDateKey || oldestDateKey === dateKey) {
+      break;
+    }
+    const oldestBytes = state.daily_cache_bytes.get(oldestDateKey) || 0;
+    state.daily_cache.delete(oldestDateKey);
+    state.daily_cache_bytes.delete(oldestDateKey);
+    state.daily_loaded.delete(oldestDateKey);
+    state.daily_cache_bytes_total = Math.max(0, state.daily_cache_bytes_total - oldestBytes);
+  }
 }
 
-async function flushReasoningBehaviorDay(runtime, dateKey) {
-  const bufferedSamples = runtime.reasoningBehavior.daily_buffers.get(dateKey) || [];
-  const existingSamples = await readReasoningBehaviorDayFile(runtime, dateKey);
-  const mergedSamples = mergeSamplesById([...existingSamples, ...bufferedSamples]);
+function enforceReasoningBehaviorCacheMemoryLimit(runtime) {
+  const state = runtime.reasoningBehavior;
+  const maxBytes = Math.max(
+    1024 * 1024,
+    Number(runtime.config?.observability?.analytics?.memory_limit_bytes) || 0,
+  );
+  let evictedCount = 0;
+  while (state.daily_cache_bytes_total > maxBytes && state.daily_cache.size > 0) {
+    const oldestDateKey = state.daily_cache.keys().next().value;
+    if (!oldestDateKey) {
+      break;
+    }
+    const cachedBytes = state.daily_cache_bytes.get(oldestDateKey) || 0;
+    state.daily_cache.delete(oldestDateKey);
+    state.daily_cache_bytes.delete(oldestDateKey);
+    state.daily_loaded.delete(oldestDateKey);
+    state.daily_cache_bytes_total = Math.max(0, state.daily_cache_bytes_total - cachedBytes);
+    evictedCount += 1;
+  }
+  return evictedCount;
+}
+
+async function readReasoningBehaviorDayFile(runtime, dateKey) {
+  if (!shouldPersistObservability(runtime)) {
+    return runtime.reasoningBehavior.daily_cache.get(dateKey) || [];
+  }
+  const state = runtime.reasoningBehavior;
+  if (state.daily_loaded.has(dateKey)) {
+    return state.daily_cache.get(dateKey) || [];
+  }
+  const pending = state.daily_load_promises.get(dateKey);
+  if (pending) return pending;
+  const loadPromise = (async () => {
+    const filePath = buildReasoningBehaviorDayFilePath(runtime, dateKey);
+    let rawText;
+    try {
+      rawText = await readFile(filePath, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        rawText = null;
+      } else {
+        throw error;
+      }
+    }
+    if (rawText === null) {
+      cacheReasoningBehaviorDaySamples(runtime, dateKey, []);
+      state.daily_load_promises.delete(dateKey);
+      return [];
+    }
+    let payload;
+    try {
+      payload = JSON.parse(rawText);
+    } catch (error) {
+      error.code = error.code || "invalid_json";
+      throw error;
+    }
+    if (!payload || !Array.isArray(payload.samples)) {
+      const schemaError = new Error("reasoning analytics day snapshot has no samples array");
+      schemaError.code = "invalid_schema";
+      throw schemaError;
+    }
+    const samples = mergeSamplesById(payload.samples);
+    cacheReasoningBehaviorDaySamples(runtime, dateKey, samples);
+    state.daily_load_promises.delete(dateKey);
+    return samples;
+  })().catch((error) => {
+    state.daily_load_promises.delete(dateKey);
+    throw error;
+  });
+  state.daily_load_promises.set(dateKey, loadPromise);
+  return loadPromise;
+}
+
+async function publishReasoningBehaviorDay(runtime, dateKey, samples) {
   await mkdir(runtime.paths.analyticsRoot, { recursive: true });
-  const snapshot = buildReasoningBehaviorSnapshotFromSamples(mergedSamples, {
+  const snapshot = buildReasoningBehaviorSnapshotFromSamples(samples, {
     recent_limit: Math.min(REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT, 50),
   });
   const payload = {
     date: dateKey,
     schema_version: REASONING_BEHAVIOR_SCHEMA_VERSION,
     generated_by: "codex-retry-gateway",
-    samples: mergedSamples,
+    samples,
     daily_summary: snapshot.summary,
   };
-  await writeFile(
-    buildReasoningBehaviorDayFilePath(runtime, dateKey),
-    `${JSON.stringify(payload, null, 2)}\n`,
-    "utf8",
-  );
+  const dayPath = buildReasoningBehaviorDayFilePath(runtime, dateKey);
+  const tempPath = `${dayPath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    await rename(tempPath, dayPath);
+  } finally {
+    try {
+      await rm(tempPath, { force: true });
+    } catch {
+      // 临时 analytics 文件清理失败不影响下次批量写入。
+    }
+  }
   runtime.reasoningBehavior.last_flush_at = new Date().toISOString();
   runtime.reasoningBehavior.last_flush_error = null;
 }
 
+function getReasoningBehaviorBufferedSamples(state, dateKey) {
+  return state.daily_buffers.get(dateKey) || [];
+}
+
+function addReasoningBehaviorBufferedSamples(state, dateKey, samples, byteCount, { prepend = false } = {}) {
+  if (!Array.isArray(samples) || samples.length === 0) {
+    return;
+  }
+  const current = getReasoningBehaviorBufferedSamples(state, dateKey);
+  state.daily_buffers.set(dateKey, prepend ? [...samples, ...current] : [...current, ...samples]);
+  const normalizedBytes = Math.max(0, Number(byteCount) || 0);
+  state.daily_buffer_bytes.set(dateKey, (state.daily_buffer_bytes.get(dateKey) || 0) + normalizedBytes);
+  state.buffered_bytes_total += normalizedBytes;
+}
+
+function detachReasoningBehaviorBufferedSamples(state, dateKey) {
+  const samples = getReasoningBehaviorBufferedSamples(state, dateKey);
+  const byteCount = state.daily_buffer_bytes.get(dateKey) || 0;
+  state.daily_buffers.delete(dateKey);
+  state.daily_buffer_bytes.delete(dateKey);
+  state.buffered_bytes_total = Math.max(0, state.buffered_bytes_total - byteCount);
+  return { samples, byteCount };
+}
+
+function logReasoningBehaviorMemoryWarning(runtime, reason) {
+  const state = runtime.reasoningBehavior;
+  const nowMs = Date.now();
+  if (nowMs - state.last_memory_warning_at_ms < OBSERVABILITY_WARNING_INTERVAL_MS) {
+    return;
+  }
+  state.last_memory_warning_at_ms = nowMs;
+  runtime.logger(
+    `[analytics-warning] reason=${reason} buffered_bytes=${state.buffered_bytes_total} dropped_samples=${state.dropped_sample_count}`,
+  );
+}
+
+function discardOldestBufferedReasoningSamples(runtime, targetBytes) {
+  const state = runtime.reasoningBehavior;
+  let removedCount = 0;
+  while (state.buffered_bytes_total > targetBytes) {
+    let oldestDateKey = null;
+    let oldestSample = null;
+    for (const [dateKey, samples] of state.daily_buffers.entries()) {
+      const candidate = samples[0];
+      if (!candidate) {
+        continue;
+      }
+      if (!oldestSample || `${candidate.ts || ""}`.localeCompare(`${oldestSample.ts || ""}`) < 0) {
+        oldestDateKey = dateKey;
+        oldestSample = candidate;
+      }
+    }
+    if (!oldestDateKey || !oldestSample) {
+      break;
+    }
+    const samples = state.daily_buffers.get(oldestDateKey) || [];
+    samples.shift();
+    const sampleBytes = Buffer.byteLength(JSON.stringify(oldestSample), "utf8");
+    const nextBytes = Math.max(0, (state.daily_buffer_bytes.get(oldestDateKey) || 0) - sampleBytes);
+    state.buffered_bytes_total = Math.max(0, state.buffered_bytes_total - sampleBytes);
+    state.dropped_sample_count += 1;
+    removedCount += 1;
+    if (samples.length === 0) {
+      state.daily_buffers.delete(oldestDateKey);
+      state.daily_buffer_bytes.delete(oldestDateKey);
+    } else {
+      state.daily_buffers.set(oldestDateKey, samples);
+      state.daily_buffer_bytes.set(oldestDateKey, nextBytes);
+    }
+  }
+  return removedCount;
+}
+
+function scheduleReasoningBehaviorRetry(runtime, dateKey) {
+  if (!shouldPersistObservability(runtime)) {
+    return;
+  }
+  const state = runtime.reasoningBehavior;
+  if (state.flush_retry_timers.has(dateKey)) {
+    return;
+  }
+  const previousDelay = state.flush_retry_delays.get(dateKey) || 0;
+  const delayMs = Math.min(
+    Math.max(
+      OBSERVABILITY_RETRY_MIN_DELAY_MS,
+      previousDelay > 0 ? previousDelay * 2 : OBSERVABILITY_RETRY_MIN_DELAY_MS,
+    ),
+    OBSERVABILITY_RETRY_MAX_DELAY_MS,
+  );
+  state.flush_retry_delays.set(dateKey, delayMs);
+  const timer = setTimeout(() => {
+    state.flush_retry_timers.delete(dateKey);
+    if (runtime.shutting_down || !shouldPersistObservability(runtime)) {
+      return;
+    }
+    enqueueReasoningBehaviorFlush(runtime, dateKey);
+  }, delayMs);
+  timer.unref?.();
+  state.flush_retry_timers.set(dateKey, timer);
+}
+
+function enforceReasoningBehaviorAuditMemoryLimit(runtime) {
+  if (!shouldPersistObservability(runtime)) {
+    return;
+  }
+  const state = runtime.reasoningBehavior;
+  const limit = runtime.config.observability.analytics.memory_limit_bytes;
+  if (state.buffered_bytes_total <= limit) {
+    return;
+  }
+  // 磁盘不可写时仍需保持有界；优先保留最新样本，丢弃最旧未提交数据并记录计数。
+  discardOldestBufferedReasoningSamples(runtime, limit);
+  logReasoningBehaviorMemoryWarning(runtime, "audit_memory_limit_reached");
+}
+
+async function flushReasoningBehaviorDay(runtime, dateKey) {
+  const state = runtime.reasoningBehavior;
+  if (!shouldPersistObservability(runtime)) return;
+  const batch = detachReasoningBehaviorBufferedSamples(state, dateKey);
+  // 阈值刷盘与最长等待定时器可能先后到达；空 batch 不得重写已有日文件。
+  if (batch.samples.length === 0) return;
+  state.daily_inflight_batches.set(dateKey, batch);
+  try {
+    const existingSamples = await readReasoningBehaviorDayFile(runtime, dateKey);
+    const mergedSamples = mergeSamplesById([...existingSamples, ...batch.samples]);
+    await publishReasoningBehaviorDay(runtime, dateKey, mergedSamples);
+    cacheReasoningBehaviorDaySamples(runtime, dateKey, mergedSamples);
+    state.flush_retry_delays.delete(dateKey);
+  } catch (error) {
+    addReasoningBehaviorBufferedSamples(state, dateKey, batch.samples, batch.byteCount, { prepend: true });
+    enforceReasoningBehaviorAuditMemoryLimit(runtime);
+    throw error;
+  } finally {
+    state.daily_inflight_batches.delete(dateKey);
+  }
+}
+
+function shouldPersistObservability(runtime) {
+  return runtime.config?.observability?.persistence_mode === "audit";
+}
+
+function enqueueReasoningBehaviorFlush(runtime, dateKey, { ignoreRetry = false } = {}) {
+  const state = runtime.reasoningBehavior;
+  if (!ignoreRetry && state.flush_retry_timers.has(dateKey)) {
+    return state.daily_write_queues.get(dateKey) || Promise.resolve();
+  }
+  const queue = state.daily_write_queues.get(dateKey) || Promise.resolve();
+  const next = queue
+    .catch(() => {})
+    .then(() => {
+      if (!ignoreRetry && state.flush_retry_timers.has(dateKey)) {
+        return undefined;
+      }
+      return flushReasoningBehaviorDay(runtime, dateKey);
+    })
+    .catch((error) => {
+      state.last_flush_error = `${error?.message || error}`;
+      runtime.logger(`[analytics-error] reasoning flush failed date=${dateKey} code=write`);
+      if (!runtime.shutting_down && shouldPersistObservability(runtime)) {
+        scheduleReasoningBehaviorRetry(runtime, dateKey);
+      }
+    });
+  state.daily_write_queues.set(dateKey, next);
+  return next;
+}
+
 function scheduleReasoningBehaviorFlush(runtime, dateKey) {
-  const existingTimer = runtime.reasoningBehavior.flush_timers.get(dateKey);
+  const state = runtime.reasoningBehavior;
+  const existingTimer = state.flush_timers.get(dateKey);
   if (existingTimer) {
     clearTimeout(existingTimer);
   }
+  if (!shouldPersistObservability(runtime)) return;
+  if (state.flush_retry_timers.has(dateKey)) {
+    state.flush_timers.delete(dateKey);
+    return;
+  }
+  const bufferedSamples = state.daily_buffers.get(dateKey) || [];
+  const bufferedBytes = state.daily_buffer_bytes.get(dateKey) || 0;
+  const limits = runtime.config.observability.analytics;
+  if (
+    bufferedSamples.length < limits.flush_sample_threshold &&
+    bufferedBytes < limits.flush_byte_threshold
+  ) {
+    const timer = setTimeout(() => {
+      state.flush_timers.delete(dateKey);
+      enqueueReasoningBehaviorFlush(runtime, dateKey);
+    }, limits.flush_max_delay_ms);
+    timer.unref?.();
+    state.flush_timers.set(dateKey, timer);
+    return;
+  }
   const timer = setTimeout(() => {
     runtime.reasoningBehavior.flush_timers.delete(dateKey);
-    flushReasoningBehaviorDay(runtime, dateKey).catch((error) => {
-      runtime.reasoningBehavior.last_flush_error = `${error?.message || error}`;
-      runtime.logger(
-        `[analytics-error] reasoning flush failed date=${dateKey} message=${error?.message || error}`,
-      );
-    });
-  }, 30);
+    enqueueReasoningBehaviorFlush(runtime, dateKey);
+  }, 0);
   timer.unref?.();
   runtime.reasoningBehavior.flush_timers.set(dateKey, timer);
 }
 
 function recordReasoningBehaviorSample(runtime, sample) {
+  const upstreamErrorContent = cloneRequestLinkContentPreview(sample?.upstream_error_content);
   const normalizedSample = clonePlainSample(sample);
   syncRequestLinkFromReasoningSample(runtime.monitor, normalizedSample);
-  recordInterceptErrorSample(runtime, normalizedSample);
+  recordInterceptErrorSample(runtime, {
+    ...normalizedSample,
+    upstream_error_content: upstreamErrorContent,
+  });
   runtime.reasoningBehavior.recent_samples.unshift(normalizedSample);
   if (runtime.reasoningBehavior.recent_samples.length > REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT) {
     runtime.reasoningBehavior.recent_samples.length = REASONING_BEHAVIOR_RECENT_SAMPLE_LIMIT;
   }
   const dateKey = normalizedSample.date_key || toLocalDateKey(normalizedSample.ts || Date.now());
-  const bufferedSamples = runtime.reasoningBehavior.daily_buffers.get(dateKey) || [];
-  bufferedSamples.push(normalizedSample);
-  runtime.reasoningBehavior.daily_buffers.set(dateKey, bufferedSamples);
+  const sampleBytes = Buffer.byteLength(JSON.stringify(normalizedSample), "utf8");
+  addReasoningBehaviorBufferedSamples(runtime.reasoningBehavior, dateKey, [normalizedSample], sampleBytes);
+  const limits = runtime.config.observability.analytics;
+  const persistenceEnabled = shouldPersistObservability(runtime);
+  const bufferedBytes = runtime.reasoningBehavior.buffered_bytes_total;
+  if (bufferedBytes > limits.memory_limit_bytes) {
+    if (persistenceEnabled) {
+      const pendingTimer = runtime.reasoningBehavior.flush_timers.get(dateKey);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        runtime.reasoningBehavior.flush_timers.delete(dateKey);
+      }
+      // 正常可写时先交给串行队列；只有写失败回流内存后才在 flush catch 中裁剪。
+      enqueueReasoningBehaviorFlush(runtime, dateKey);
+      logReasoningBehaviorMemoryWarning(runtime, "flush_forced_by_memory_limit");
+    } else {
+      discardOldestBufferedReasoningSamples(runtime, limits.memory_limit_bytes);
+      logReasoningBehaviorMemoryWarning(runtime, "memory_limit_reached");
+    }
+  }
+  if (!persistenceEnabled) return;
+  // 新样本本身过大时仍已触发强制刷盘，不能再留下一个最长等待定时器。
+  if (bufferedBytes > limits.memory_limit_bytes) return;
   scheduleReasoningBehaviorFlush(runtime, dateKey);
 }
 
@@ -3661,24 +5543,23 @@ async function readReasoningBehaviorSamplesByDateRange(runtime, dateFrom, dateTo
   const normalizedTo = normalizeDateKeyInput(dateTo);
   const combinedSamples = [];
 
-  try {
-    const fileNames = await readdir(runtime.paths.analyticsRoot);
-    for (const fileName of fileNames) {
-      const match = fileName.match(/^reasoning-behavior-(\d{4}-\d{2}-\d{2})\.json$/);
-      if (!match) {
-        continue;
-      }
-      const dateKey = match[1];
-      if (!isDateKeyWithinRange(dateKey, normalizedFrom, normalizedTo)) {
-        continue;
-      }
-      const payload = await readOptionalJson(path.join(runtime.paths.analyticsRoot, fileName));
-      if (Array.isArray(payload?.samples)) {
-        combinedSamples.push(...payload.samples);
+  if (shouldPersistObservability(runtime)) {
+    let fileNames = [];
+    try {
+      fileNames = await readdir(runtime.paths.analyticsRoot);
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw error;
       }
     }
-  } catch {
-    // analytics dir may not exist yet
+    for (const fileName of fileNames) {
+      const match = fileName.match(/^reasoning-behavior-(\d{4}-\d{2}-\d{2})\.json$/);
+      if (!match) continue;
+      const dateKey = match[1];
+      if (!isDateKeyWithinRange(dateKey, normalizedFrom, normalizedTo)) continue;
+      const samples = await readReasoningBehaviorDayFile(runtime, dateKey);
+      combinedSamples.push(...samples);
+    }
   }
 
   for (const [dateKey, bufferedSamples] of runtime.reasoningBehavior.daily_buffers.entries()) {
@@ -3686,6 +5567,20 @@ async function readReasoningBehaviorSamplesByDateRange(runtime, dateFrom, dateTo
       continue;
     }
     combinedSamples.push(...bufferedSamples);
+  }
+
+  for (const [dateKey, cachedSamples] of runtime.reasoningBehavior.daily_cache.entries()) {
+    if (!isDateKeyWithinRange(dateKey, normalizedFrom, normalizedTo)) {
+      continue;
+    }
+    combinedSamples.push(...cachedSamples);
+  }
+
+  for (const [dateKey, batch] of runtime.reasoningBehavior.daily_inflight_batches.entries()) {
+    if (!isDateKeyWithinRange(dateKey, normalizedFrom, normalizedTo)) {
+      continue;
+    }
+    combinedSamples.push(...(batch?.samples || []));
   }
 
   return mergeSamplesById(combinedSamples).sort((left, right) =>
@@ -4985,6 +6880,12 @@ function createMonitor() {
     blocked_response_count: 0,
     blocked_streaming_count: 0,
     blocked_non_streaming_count: 0,
+    reasoning_blocked_response_count: 0,
+    reasoning_blocked_streaming_count: 0,
+    reasoning_blocked_non_streaming_count: 0,
+    error_retry_blocked_response_count: 0,
+    error_retry_blocked_streaming_count: 0,
+    error_retry_blocked_non_streaming_count: 0,
     continuation_recovery_count: 0,
     continuation_recovery_success_count: 0,
     capacity_trigger_count: 0,
@@ -5092,21 +6993,284 @@ function createMonitorRecorder(monitor) {
   };
 }
 
-function createLogger(logPath, recordEntry) {
+function createLogger(logPath, recordEntry, options = {}) {
   if (!logPath) {
-    return (message) => {
+    const logger = (message) => {
       const entry = recordEntry ? recordEntry(message) : { at: new Date().toISOString(), message };
       process.stdout.write(`${entry.at} ${entry.message}\n`);
     };
+    logger.flush = async () => {};
+    logger.updateOptions = () => {};
+    return logger;
   }
 
-  const stream = fs.createWriteStream(logPath, { flags: "a" });
-  return (message) => {
+  function resolveLoggerOptions(nextOptions = {}) {
+    return {
+      maxFileBytes: Number.isSafeInteger(nextOptions.max_file_bytes)
+        ? nextOptions.max_file_bytes
+        : Number.isSafeInteger(nextOptions.maxFileBytes)
+          ? nextOptions.maxFileBytes
+          : 50 * 1024 * 1024,
+      retentionMaxBytes: Number.isSafeInteger(nextOptions.retention_max_bytes)
+        ? nextOptions.retention_max_bytes
+        : Number.isSafeInteger(nextOptions.retentionMaxBytes)
+          ? nextOptions.retentionMaxBytes
+          : 200 * 1024 * 1024,
+      queueMaxBytes: Number.isSafeInteger(nextOptions.queue_max_bytes)
+        ? nextOptions.queue_max_bytes
+        : Number.isSafeInteger(nextOptions.queueMaxBytes)
+          ? nextOptions.queueMaxBytes
+          : LOG_WRITE_QUEUE_DEFAULT_MAX_BYTES,
+      flushByteThreshold: Number.isSafeInteger(nextOptions.flush_byte_threshold)
+        ? nextOptions.flush_byte_threshold
+        : Number.isSafeInteger(nextOptions.flushByteThreshold)
+          ? nextOptions.flushByteThreshold
+          : LOG_FLUSH_BYTE_THRESHOLD,
+      flushMaxDelayMs: Number.isSafeInteger(nextOptions.flush_max_delay_ms)
+        ? nextOptions.flush_max_delay_ms
+        : Number.isSafeInteger(nextOptions.flushMaxDelayMs)
+          ? nextOptions.flushMaxDelayMs
+          : LOG_FLUSH_MAX_DELAY_MS,
+    };
+  }
+
+  let {
+    maxFileBytes,
+    retentionMaxBytes,
+    queueMaxBytes,
+    flushByteThreshold,
+    flushMaxDelayMs,
+  } = resolveLoggerOptions(options);
+  let streamError = null;
+  function createLogStream() {
+    const nextStream = fs.createWriteStream(logPath, { flags: "a" });
+    // WriteStream 的 error 必须被消费；磁盘故障不能变成 gateway 未处理异常。
+    nextStream.on("error", (error) => {
+      streamError = error;
+    });
+    return nextStream;
+  }
+  let stream = createLogStream();
+  let currentBytes = 0;
+  let queuedBytes = 0;
+  let droppedFileWriteCount = 0;
+  let pendingLines = [];
+  let pendingBytes = 0;
+  let flushTimer = null;
+  try {
+    currentBytes = fs.statSync(logPath).size;
+  } catch {
+    currentBytes = 0;
+  }
+  let fileQueue = Promise.resolve();
+
+  async function closeCurrentStream() {
+    const currentStream = stream;
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      currentStream.once("error", finish);
+      currentStream.end(finish);
+    });
+  }
+
+  async function cleanupArchivedLogs(reservedBytes = 0) {
+    try {
+      const archivePrefix = `${path.basename(logPath)}.`;
+      const directory = path.dirname(logPath);
+      // 只清理本进程生成的精确归档名，不能误删同前缀的用户备份或备注文件。
+      const names = (await readdir(directory)).filter((name) =>
+        name.startsWith(archivePrefix) &&
+        LOG_ARCHIVE_FILE_NAME_PATTERN.test(name.slice(archivePrefix.length)),
+      );
+      const entries = await Promise.all(
+        names.map(async (name) => {
+          const filePath = path.join(directory, name);
+          try {
+            return { filePath, name, size: (await fs.promises.stat(filePath)).size };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const reserved = Math.max(0, Number(reservedBytes) || 0);
+      let totalBytes = currentBytes + reserved;
+      const archives = entries.filter(Boolean).sort((left, right) => left.name.localeCompare(right.name));
+      totalBytes += archives.reduce((sum, item) => sum + item.size, 0);
+      for (const archive of archives) {
+        if (totalBytes <= retentionMaxBytes) {
+          break;
+        }
+        try {
+          await rm(archive.filePath, { force: true });
+          totalBytes -= archive.size;
+        } catch {
+          // 保留下一次轮转继续清理，日志写入不能因清理失败中断。
+        }
+      }
+    } catch {
+      // 轮转清理是 best effort，不能影响代理主链。
+    }
+  }
+
+  async function rotateIfNeeded(incomingBytes) {
+    if (currentBytes === 0 || currentBytes + incomingBytes <= maxFileBytes) {
+      return;
+    }
+    await closeCurrentStream();
+    const archivePath = `${logPath}.${new Date().toISOString().replace(/[:.]/g, "-")}.${process.pid}.${crypto.randomUUID()}`;
+    try {
+      await rename(logPath, archivePath);
+      currentBytes = 0;
+    } catch {
+      // Windows 临时占用时继续追加当前文件，下一条日志再尝试轮转。
+      try {
+        currentBytes = fs.statSync(logPath).size;
+      } catch {
+        currentBytes = 0;
+      }
+    }
+    streamError = null;
+    stream = createLogStream();
+    // 为当前即将追加的日志行预留空间，避免轮转后总保留量短暂超过上限。
+    await cleanupArchivedLogs(incomingBytes);
+  }
+
+  function appendBatch(lines, batchBytes) {
+    return new Promise((resolve) => {
+      const currentStream = stream;
+      let settled = false;
+      const finish = (written) => {
+        if (settled) return;
+        settled = true;
+        currentStream.removeListener("error", onError);
+        if (written && !streamError) {
+          currentBytes += batchBytes;
+        }
+        resolve(written && !streamError);
+      };
+      const onError = () => finish(false);
+      currentStream.once("error", onError);
+      try {
+        currentStream.write(lines.join(""), () => finish(true));
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  function flushPendingLines() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingLines.length === 0) {
+      return fileQueue;
+    }
+    const lines = pendingLines;
+    const batchBytes = pendingBytes;
+    pendingLines = [];
+    pendingBytes = 0;
+    fileQueue = fileQueue
+      .catch(() => {})
+      .then(async () => {
+        if (streamError) {
+          try {
+            stream.destroy();
+          } catch {
+            // 已损坏的日志流无需阻断后续请求。
+          }
+          try {
+            currentBytes = fs.statSync(logPath).size;
+          } catch {
+            currentBytes = 0;
+          }
+          streamError = null;
+          stream = createLogStream();
+        }
+        await rotateIfNeeded(batchBytes);
+        await appendBatch(lines, batchBytes);
+      })
+      .finally(() => {
+        queuedBytes = Math.max(0, queuedBytes - batchBytes);
+      })
+      .catch(() => {});
+    return fileQueue;
+  }
+
+  function schedulePendingLogFlush() {
+    if (flushTimer || pendingLines.length === 0) {
+      return;
+    }
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushPendingLines();
+    }, flushMaxDelayMs);
+    flushTimer.unref?.();
+  }
+
+  // 启动时先治理历史归档；后续正常写入只在轮转边界扫描目录，避免每条日志都读目录。
+  fileQueue = fileQueue
+    .then(() => rotateIfNeeded(0))
+    .then(() => cleanupArchivedLogs())
+    .catch(() => {});
+
+  const logger = (message) => {
     const entry = recordEntry ? recordEntry(message) : { at: new Date().toISOString(), message };
     const line = `${entry.at} ${entry.message}\n`;
-    stream.write(line);
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    if (queuedBytes + lineBytes > queueMaxBytes) {
+      droppedFileWriteCount += 1;
+      process.stdout.write(line);
+      return;
+    }
+    queuedBytes += lineBytes;
+    pendingLines.push(line);
+    pendingBytes += lineBytes;
+    if (pendingBytes >= flushByteThreshold) {
+      flushPendingLines();
+    } else {
+      schedulePendingLogFlush();
+    }
     process.stdout.write(line);
   };
+  logger.flush = async () => {
+    flushPendingLines();
+    await fileQueue.catch(() => {});
+  };
+  logger.updateOptions = (nextOptions = {}) => {
+    const next = resolveLoggerOptions(nextOptions);
+    maxFileBytes = next.maxFileBytes;
+    retentionMaxBytes = next.retentionMaxBytes;
+    queueMaxBytes = next.queueMaxBytes;
+    flushByteThreshold = next.flushByteThreshold;
+    flushMaxDelayMs = next.flushMaxDelayMs;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingLines.length > 0) {
+      if (pendingBytes >= flushByteThreshold) {
+        flushPendingLines();
+      } else {
+        schedulePendingLogFlush();
+      }
+    }
+  };
+  logger.getStatus = () => ({
+    queued_bytes: queuedBytes,
+    dropped_file_write_count: droppedFileWriteCount,
+    max_file_bytes: maxFileBytes,
+    retention_max_bytes: retentionMaxBytes,
+    queue_max_bytes: queueMaxBytes,
+    flush_byte_threshold: flushByteThreshold,
+    flush_max_delay_ms: flushMaxDelayMs,
+  });
+  return logger;
 }
 
 function incrementReasoningCount(counter, reasoning) {
@@ -5165,12 +7329,27 @@ function recordFailedProxyRequestForSample(monitor, requestTracking, sample) {
   return true;
 }
 
-function recordBlockedResponse(monitor, streamKind) {
+function recordBlockedResponse(monitor, streamKind, source) {
   monitor.blocked_response_count += 1;
   if (streamKind === "stream") {
     monitor.blocked_streaming_count += 1;
   } else if (streamKind === "non-stream") {
     monitor.blocked_non_streaming_count += 1;
+  }
+
+  const sourcePrefix = source === "reasoning"
+    ? "reasoning_blocked"
+    : source === "error_retry"
+      ? "error_retry_blocked"
+      : null;
+  if (!sourcePrefix) {
+    return;
+  }
+  monitor[`${sourcePrefix}_response_count`] += 1;
+  if (streamKind === "stream") {
+    monitor[`${sourcePrefix}_streaming_count`] += 1;
+  } else if (streamKind === "non-stream") {
+    monitor[`${sourcePrefix}_non_streaming_count`] += 1;
   }
 }
 
@@ -5514,6 +7693,12 @@ function buildMetricsSnapshot(monitor) {
     blocked_response_count: monitor.blocked_response_count,
     blocked_streaming_count: monitor.blocked_streaming_count,
     blocked_non_streaming_count: monitor.blocked_non_streaming_count,
+    reasoning_blocked_response_count: monitor.reasoning_blocked_response_count,
+    reasoning_blocked_streaming_count: monitor.reasoning_blocked_streaming_count,
+    reasoning_blocked_non_streaming_count: monitor.reasoning_blocked_non_streaming_count,
+    error_retry_blocked_response_count: monitor.error_retry_blocked_response_count,
+    error_retry_blocked_streaming_count: monitor.error_retry_blocked_streaming_count,
+    error_retry_blocked_non_streaming_count: monitor.error_retry_blocked_non_streaming_count,
     continuation_recovery_count: continuationRecoveryCount,
     continuation_recovery_success_count: continuationRecoverySuccessCount,
     continuation_recovery_success_ratio:
@@ -5672,21 +7857,13 @@ function buildProbeRequestUrl(baseUrl, endpointPath) {
 }
 
 async function buildActiveProbeAuthHeaders(runtime) {
-  const state = await readOptionalJson(runtime.paths.statePath);
+  const state = await readRuntimeState(runtime);
   const codexConfigPath = state?.codex_config_path;
-  const providerName = state?.provider_name;
-  if (!codexConfigPath || !providerName) {
+  if (!codexConfigPath || !state?.provider_name) {
     return new Headers();
   }
 
-  let requiresOpenaiAuth = false;
-  try {
-    const codexConfig = await readFile(codexConfigPath, "utf8");
-    requiresOpenaiAuth =
-      extractProviderBooleanSetting(codexConfig, providerName, "requires_openai_auth") === true;
-  } catch {
-    requiresOpenaiAuth = false;
-  }
+  const requiresOpenaiAuth = state.requires_openai_auth === true;
 
   const headers = new Headers({
     "content-type": "application/json; charset=utf-8",
@@ -5736,33 +7913,53 @@ function getActiveProbeRequestProfile(runtime) {
 }
 
 async function readLocalConfigModel(runtime) {
-  const state = await readOptionalJson(runtime.paths.statePath);
-  const configPath = state?.codex_config_path;
-  if (!configPath) {
-    return null;
-  }
+  const state = await readRuntimeState(runtime);
+  runtime.localConfigModelCache = state?.local_config_model || null;
+  runtime.localConfigModelCacheLoaded = true;
+  return runtime.localConfigModelCache;
+}
 
-  try {
-    const content = await readFile(configPath, "utf8");
-    return extractTopLevelModel(content);
-  } catch {
-    return null;
+function waitForInflightRequestsToSettle(runtime, deadlineMs) {
+  if (!runtime || runtime.inflight_request_count <= 0 || Date.now() >= deadlineMs) {
+    return Promise.resolve();
   }
+  return new Promise((resolve) => {
+    const check = () => {
+      if (runtime.inflight_request_count <= 0 || Date.now() >= deadlineMs) {
+        resolve();
+        return;
+      }
+      setTimeout(check, Math.min(25, Math.max(1, deadlineMs - Date.now())));
+    };
+    check();
+  });
 }
 
 async function getLocalConfigModel(runtime) {
-  const model = await readLocalConfigModel(runtime);
-  runtime.localConfigModelCache = model;
-  return model;
+  return readLocalConfigModel(runtime);
 }
 
 async function loadConfig(configPath) {
   const content = await readFile(configPath, "utf8");
   const loaded = JSON.parse(content);
   const config = { ...DEFAULT_CONFIG, ...loaded };
+  config.config_schema_version = normalizeConfigSchemaVersion(loaded.config_schema_version);
+  config.config_revision = normalizeConfigRevision(loaded.config_revision);
+  config.provider_pool = normalizeProviderPoolConfig(loaded.provider_pool, {
+    allowStoredCredential: true,
+  });
+  config.observability = normalizeObservabilityConfig(loaded.observability);
   config.request_body_limit_bytes = normalizeRequestBodyLimitBytes(
     loaded.request_body_limit_bytes,
     DEFAULT_CONFIG.request_body_limit_bytes,
+  );
+  config.max_concurrent_requests_enabled = normalizeMaxConcurrentRequestsEnabled(
+    loaded.max_concurrent_requests_enabled,
+    DEFAULT_CONFIG.max_concurrent_requests_enabled,
+  );
+  config.max_concurrent_requests = normalizeMaxConcurrentRequests(
+    loaded.max_concurrent_requests,
+    DEFAULT_CONFIG.max_concurrent_requests,
   );
   config.endpoints = normalizeStringList(config.endpoints, DEFAULT_CONFIG.endpoints).map(normalizePath);
   config.reasoning_equals = normalizeIntegerList(
@@ -5884,7 +8081,9 @@ async function loadConfig(configPath) {
     throw new Error("流式与非流式至少选择一个拦截目标");
   }
   config.active_probe = normalizeActiveProbeConfig(loaded.active_probe);
-  if (!config.upstream_base_url) {
+  config.observability = normalizeObservabilityConfig(loaded.observability);
+  assertProviderPoolDeploymentBoundary(config);
+  if (!config.upstream_base_url && !config.provider_pool.enabled) {
     throw new Error("配置缺少 upstream_base_url");
   }
   return config;
@@ -6931,47 +9130,112 @@ async function readOptionalJson(jsonPath) {
 }
 
 async function writeConfig(configPath, config) {
-  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  // 仅用于隔离回归，稳定复现两个管理请求同时保存配置的窗口。
+  const testDelayText = `${process.env.CODEX_RETRY_GATEWAY_TEST_CONFIG_WRITE_DELAY_MS || ""}`;
+  const testDelayMs = /^\d+$/.test(testDelayText) ? Number(testDelayText) : 0;
+  if (
+    Number.isSafeInteger(testDelayMs) &&
+    testDelayMs > 0 &&
+    testDelayMs <= CONFIG_WRITE_TEST_MAX_DELAY_MS
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, testDelayMs));
+  }
+
+  const tempPath = `${configPath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, `${JSON.stringify(config, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await chmod(tempPath, 0o600);
+    if (process.platform !== "win32") {
+      const tempStat = await stat(tempPath);
+      if ((tempStat.mode & 0o077) !== 0) {
+        throw new Error("配置临时文件权限不是 owner-private");
+      }
+    }
+    await rename(tempPath, configPath);
+  } finally {
+    try {
+      await rm(tempPath, { force: true });
+    } catch {
+      // 配置临时文件的清理失败不能覆盖原始写入错误。
+    }
+  }
 }
 
 function extractProviderBaseUrl(content, providerName) {
-  if (!content || !providerName) {
+  const section = extractProviderConfigSection(content, providerName);
+  if (!section) {
     return null;
   }
-
-  const sectionPattern = new RegExp(
-    String.raw`^\[model_providers\.${providerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\]\s*$[\s\S]*?(?=^\[|\Z)`,
-    "m",
-  );
-  const sectionMatch = content.match(sectionPattern);
-  if (!sectionMatch) {
-    return null;
-  }
-
-  const baseUrlMatch = sectionMatch[0].match(/^\s*base_url\s*=\s*"([^"]+)"\s*$/m);
+  const baseUrlMatch = section.match(/^\s*base_url\s*=\s*"([^"]+)"\s*$/m);
   return baseUrlMatch ? baseUrlMatch[1] : null;
 }
 
 async function readRuntimeState(runtime) {
-  const state = await readOptionalJson(runtime.paths.statePath);
-  if (!state) {
-    return null;
+  const cache = runtime.stateCache || (runtime.stateCache = {
+    value: null,
+    loaded_at_ms: 0,
+    promise: null,
+  });
+  const nowMs = Date.now();
+  if (cache.loaded_at_ms > 0 && nowMs - cache.loaded_at_ms < RUNTIME_IDENTITY_CACHE_TTL_MS) {
+    return cache.value;
   }
-
-  let codexCurrentBaseUrl = null;
-  if (state.codex_config_path && state.provider_name) {
-    try {
-      const codexConfig = await readFile(state.codex_config_path, "utf8");
-      codexCurrentBaseUrl = extractProviderBaseUrl(codexConfig, state.provider_name);
-    } catch {
-      codexCurrentBaseUrl = null;
+  if (cache.promise) return cache.promise;
+  cache.promise = (async () => {
+    const state = await readOptionalJson(runtime.paths.statePath);
+    if (!state) {
+      cache.value = null;
+      cache.loaded_at_ms = Date.now();
+      cache.promise = null;
+      return null;
     }
-  }
 
-  return {
-    ...state,
-    codex_current_base_url: codexCurrentBaseUrl,
+    let codexCurrentBaseUrl = null;
+    let localConfigModel = null;
+    let requiresOpenaiAuth = false;
+    if (state.codex_config_path) {
+      try {
+        const codexConfig = await readFile(state.codex_config_path, "utf8");
+        if (state.provider_name) {
+          codexCurrentBaseUrl = extractProviderBaseUrl(codexConfig, state.provider_name);
+          requiresOpenaiAuth =
+            extractProviderBooleanSetting(codexConfig, state.provider_name, "requires_openai_auth") === true;
+        }
+        localConfigModel = extractTopLevelModel(codexConfig);
+      } catch {
+        codexCurrentBaseUrl = null;
+        localConfigModel = null;
+        requiresOpenaiAuth = false;
+      }
+    }
+
+    cache.value = {
+      ...state,
+      codex_current_base_url: codexCurrentBaseUrl,
+      local_config_model: localConfigModel,
+      requires_openai_auth: requiresOpenaiAuth,
+    };
+    cache.loaded_at_ms = Date.now();
+    cache.promise = null;
+    return cache.value;
+  })().catch((error) => {
+    cache.promise = null;
+    throw error;
+  });
+  return cache.promise;
+}
+
+function invalidateRuntimeStateCache(runtime, value = null) {
+  runtime.stateCache = {
+    value,
+    loaded_at_ms: value === null ? 0 : Date.now(),
+    promise: null,
   };
+  runtime.localConfigModelCache = null;
+  runtime.localConfigModelCacheLoaded = false;
 }
 
 async function restoreRuntimeState(runtime, state) {
@@ -6990,6 +9254,7 @@ async function restoreRuntimeState(runtime, state) {
     rm(runtime.paths.statePath, { force: true }),
     rm(runtime.paths.pidPath, { force: true }),
   ]);
+  invalidateRuntimeStateCache(runtime, null);
 }
 
 function jsonResponse(res, statusCode, payload, headers = {}) {
@@ -7011,7 +9276,73 @@ function htmlResponse(res, html) {
   res.end(html);
 }
 
+function isLoopbackRemoteAddress(address) {
+  const normalized = `${address || ""}`.trim().toLowerCase();
+  const withoutMappedPrefix = normalized.startsWith("::ffff:")
+    ? normalized.slice("::ffff:".length)
+    : normalized;
+  return isLoopbackHostname(withoutMappedPrefix);
+}
+
+function getManagementMutationRejection(runtime, req) {
+  if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+    return {
+      code: "management_access_denied",
+      message: "管理写操作只允许本机 loopback 访问",
+    };
+  }
+  const originHeader = req.headers.origin;
+  if (originHeader === undefined) {
+    // curl/CLI 不一定发送 Origin；浏览器跨源写请求会携带并在下方校验。
+    return null;
+  }
+  if (typeof originHeader !== "string" || originHeader === "null") {
+    return {
+      code: "management_origin_not_allowed",
+      message: "管理写操作拒绝当前浏览器来源",
+    };
+  }
+  let origin;
+  try {
+    origin = new URL(originHeader);
+  } catch {
+    return {
+      code: "management_origin_not_allowed",
+      message: "管理写操作拒绝当前浏览器来源",
+    };
+  }
+  const originPort = origin.port || (origin.protocol === "http:" ? "80" : "443");
+  if (
+    origin.protocol !== "http:" ||
+    !isLoopbackHostname(origin.hostname) ||
+    originPort !== `${runtime.config.listen_port}` ||
+    origin.origin !== originHeader
+  ) {
+    return {
+      code: "management_origin_not_allowed",
+      message: "管理写操作拒绝当前浏览器来源",
+    };
+  }
+  return null;
+}
+
 function buildEditableConfig(currentConfig, payload) {
+  const nextMaxConcurrentRequestsEnabled =
+    payload.max_concurrent_requests_enabled === undefined
+      ? normalizeMaxConcurrentRequestsEnabled(
+          currentConfig.max_concurrent_requests_enabled,
+          DEFAULT_CONFIG.max_concurrent_requests_enabled,
+        )
+      : normalizeEditableMaxConcurrentRequestsEnabled(
+          payload.max_concurrent_requests_enabled,
+        );
+  const nextMaxConcurrentRequests =
+    payload.max_concurrent_requests === undefined
+      ? normalizeMaxConcurrentRequests(
+          currentConfig.max_concurrent_requests,
+          DEFAULT_CONFIG.max_concurrent_requests,
+        )
+      : normalizeEditableMaxConcurrentRequests(payload.max_concurrent_requests);
   const nextReasoning = normalizeIntegerList(payload.reasoning_equals, currentConfig.reasoning_equals);
   const nextInterceptRuleMode =
     payload.intercept_rule_mode === undefined
@@ -7181,6 +9512,22 @@ function buildEditableConfig(currentConfig, payload) {
       : payload.active_probe?.enabled === undefined
         ? Boolean(currentConfig.active_probe?.enabled)
         : Boolean(payload.active_probe.enabled);
+  const nextObservability =
+    payload.observability === undefined
+      ? normalizeObservabilityConfig(currentConfig.observability)
+      : normalizeEditableObservabilityConfig(currentConfig.observability, payload.observability);
+  if (payload.credential_ops !== undefined && payload.provider_pool === undefined) {
+    throw new Error("credential_ops 只能与完整 provider_pool 快照一起提交");
+  }
+  const nextProviderPool = payload.provider_pool === undefined
+    ? normalizeProviderPoolConfig(currentConfig.provider_pool, {
+        allowStoredCredential: true,
+      })
+    : buildManagedProviderPoolConfig(
+        currentConfig.provider_pool,
+        payload.provider_pool,
+        payload.credential_ops,
+      );
 
   if (nextInterceptRuleMode !== INTERCEPT_RULE_MODE_NONE && nextReasoning.length === 0) {
     throw new Error("reasoning_equals 不能为空");
@@ -7202,8 +9549,13 @@ function buildEditableConfig(currentConfig, payload) {
     throw new Error("开启自动探测前，至少选择一个探测目标模型");
   }
 
-  return {
+  const nextConfig = {
     ...currentConfig,
+    config_schema_version: CONFIG_SCHEMA_VERSION,
+    config_revision: normalizeConfigRevision(currentConfig.config_revision),
+    max_concurrent_requests_enabled: nextMaxConcurrentRequestsEnabled,
+    max_concurrent_requests: nextMaxConcurrentRequests,
+    provider_pool: nextProviderPool,
     intercept_rule_mode: nextInterceptRuleMode,
     reasoning_match_mode: nextReasoningMatchMode,
     reasoning_equals: nextReasoning,
@@ -7229,7 +9581,111 @@ function buildEditableConfig(currentConfig, payload) {
     continuation_marker_text: nextContinuationMarkerText,
     log_match: payload.log_match === undefined ? currentConfig.log_match : Boolean(payload.log_match),
     active_probe: nextActiveProbe,
+    observability: nextObservability,
   };
+  assertProviderPoolDeploymentBoundary(nextConfig);
+  return nextConfig;
+}
+
+function createInvalidConfigUpdateError(error) {
+  const validationError = new Error(error?.message || String(error));
+  validationError.code = "invalid_config";
+  return validationError;
+}
+
+function createConfigWriteError() {
+  const writeError = new Error("配置文件写入失败，当前配置未变更");
+  writeError.code = "config_write_failed";
+  return writeError;
+}
+
+function createConfigRevisionConflictError(currentRevision) {
+  const conflictError = new Error("配置已被其它请求更新，请刷新后重试");
+  conflictError.code = "config_revision_conflict";
+  conflictError.current_revision = currentRevision;
+  return conflictError;
+}
+
+function assertExpectedConfigRevision(currentConfig, payload) {
+  const touchesProviderPool =
+    payload.provider_pool !== undefined || payload.credential_ops !== undefined;
+  if (payload.expected_revision === undefined) {
+    if (touchesProviderPool) {
+      throw new Error("provider_pool 更新必须携带 expected_revision");
+    }
+    return;
+  }
+  if (!Number.isSafeInteger(payload.expected_revision) || payload.expected_revision < 1) {
+    throw new Error("expected_revision 必须是正整数");
+  }
+  const currentRevision = normalizeConfigRevision(currentConfig.config_revision);
+  if (payload.expected_revision !== currentRevision) {
+    throw createConfigRevisionConflictError(currentRevision);
+  }
+}
+
+async function applyRuntimeConfigUpdate(runtime, payload) {
+  let nextConfig;
+  try {
+    // 必须在串行队列实际执行时重新基于最新 runtime 配置合并局部 patch。
+    assertExpectedConfigRevision(runtime.config, payload);
+    nextConfig = buildEditableConfig(runtime.config, payload);
+    const currentRevision = normalizeConfigRevision(runtime.config.config_revision);
+    if (currentRevision >= Number.MAX_SAFE_INTEGER) {
+      throw new Error("config_revision 已达到安全整数上限");
+    }
+    nextConfig.config_revision = currentRevision + 1;
+  } catch (error) {
+    if (error?.code === "config_revision_conflict") {
+      throw error;
+    }
+    throw createInvalidConfigUpdateError(error);
+  }
+
+  const previousConfig = runtime.config;
+  try {
+    await writeConfig(runtime.configPath, nextConfig);
+  } catch (error) {
+    const code = normalizeInterceptErrorToken(error?.code) || "write_failed";
+    try {
+      runtime.logger(`[config] write_failed code=${code}`);
+    } catch {
+      // 配置写入失败不能再因日志异常遮蔽稳定的管理 API 错误。
+    }
+    throw createConfigWriteError();
+  }
+
+  const previousProviderPoolRuntime = runtime.providerPoolRuntime;
+  runtime.config = nextConfig;
+  runtime.providerPoolRuntime = nextConfig.provider_pool?.enabled
+    ? createProviderPoolRuntime(nextConfig.provider_pool, {
+        configRevision: nextConfig.config_revision,
+        sharedState: runtime.providerPoolSharedState,
+      })
+    : null;
+  if (previousProviderPoolRuntime) {
+    retireProviderPoolRuntime(
+      previousProviderPoolRuntime,
+      nextConfig.provider_pool?.enabled ? "runtime_replaced" : "provider_pool_disabled",
+    );
+  }
+  publishProviderPoolHealthConfig(runtime);
+  publishProviderPoolAffinityConfig(runtime);
+  retireDrainedProviderPoolHealthIdentities(runtime, previousProviderPoolRuntime);
+  drainProxyExecutionQueue(runtime);
+  await applyObservabilityConfigUpdate(runtime, previousConfig);
+  scheduleActiveProbes(runtime);
+  return nextConfig;
+}
+
+function enqueueRuntimeConfigUpdate(runtime, payload) {
+  const previousQueue = runtime.config_update_queue || Promise.resolve();
+  const update = previousQueue
+    .catch(() => {})
+    .then(() => applyRuntimeConfigUpdate(runtime, payload));
+  // 后续保存必须能在一次验证或 I/O 失败后继续执行。
+  runtime.config_update_queue = update.catch(() => {});
+  return update;
 }
 
 function buildManagementHtml() {
@@ -7243,6 +9699,7 @@ function buildManagementHtml() {
     logsPath: LOGS_API_PATH,
     requestLinksPath: REQUEST_LINKS_API_PATH,
     interceptErrorsPath: INTERCEPT_ERRORS_API_PATH,
+    providerPoolHealthReleasePath: PROVIDER_POOL_HEALTH_RELEASE_API_PATH,
     restorePath: RESTORE_API_PATH,
   };
 
@@ -8007,6 +10464,10 @@ function buildManagementHtml() {
         max-height: 220px;
       }
 
+      .request-links-group[data-request-links-group="queued"] .request-links-list {
+        max-height: 280px;
+      }
+
       .request-links-table {
         margin: 0;
         overflow: hidden;
@@ -8043,6 +10504,131 @@ function buildManagementHtml() {
 
       .request-link-item:last-child {
         border-bottom: 0;
+      }
+
+      .queued-request-link-item {
+        border-bottom: 1px solid var(--line);
+      }
+
+      .queued-request-link-item:last-child {
+        border-bottom: 0;
+      }
+
+      .queued-request-link-row {
+        display: grid;
+        grid-template-columns:
+          minmax(0, 1.7fr) minmax(88px, 0.7fr) minmax(72px, 0.55fr)
+          minmax(84px, 0.7fr) minmax(112px, 0.8fr);
+        gap: 8px;
+        align-items: center;
+        min-height: 64px;
+        padding: 9px 12px;
+      }
+
+      .queued-request-link-table-head {
+        display: grid;
+        grid-template-columns:
+          minmax(0, 1.7fr) minmax(88px, 0.7fr) minmax(72px, 0.55fr)
+          minmax(84px, 0.7fr) minmax(112px, 0.8fr);
+        gap: 8px;
+        align-items: center;
+        min-height: 34px;
+        padding: 7px 12px;
+        border-bottom: 1px solid var(--line);
+        color: var(--muted);
+        background: rgba(31, 29, 26, 0.035);
+        font-size: 11px;
+        font-weight: 800;
+        text-align: center;
+      }
+
+      .queued-request-link-cell {
+        min-width: 0;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.45;
+        text-align: center;
+      }
+
+      .queued-request-link-cell strong {
+        display: block;
+        color: var(--ink);
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 11px;
+        font-weight: 700;
+        overflow-wrap: anywhere;
+      }
+
+      .queued-request-link-label {
+        display: none;
+        margin-bottom: 2px;
+        color: var(--muted);
+        font-size: 10px;
+        font-weight: 700;
+      }
+
+      .queued-request-link-request {
+        min-width: 0;
+        text-align: left;
+      }
+
+      .queued-request-link-request-head {
+        display: flex;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: 7px;
+        min-width: 0;
+      }
+
+      .queued-request-link-url {
+        display: block;
+        min-width: 0;
+        margin-top: 3px;
+        color: var(--ink);
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 11px;
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+      }
+
+      .request-links-queue-pagination {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 9px;
+      }
+
+      .request-links-queue-page-meta {
+        min-width: 0;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.45;
+        text-align: right;
+      }
+
+      .request-links-queue-page-button {
+        min-height: 32px;
+        padding: 6px 10px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        color: var(--ink);
+        background: transparent;
+        font-size: 12px;
+      }
+
+      .request-links-queue-page-button:hover:not(:disabled),
+      .request-links-queue-page-button:focus-visible:not(:disabled) {
+        color: var(--accent);
+        border-color: var(--accent);
+        background: rgba(31, 111, 95, 0.055);
+        outline: none;
+      }
+
+      .request-links-queue-page-button:disabled {
+        cursor: default;
+        opacity: 0.48;
       }
 
       .request-link-button {
@@ -8304,16 +10890,25 @@ function buildManagementHtml() {
         text-align: center;
       }
 
-      .request-link-status[data-state="preparing"] {
+      .request-link-status[data-state="preparing"],
+      .request-link-status[data-state="retry_waiting"] {
         color: #785615;
         border-color: rgba(120, 86, 21, 0.22);
         background: rgba(214, 164, 53, 0.13);
       }
 
-      .request-link-status[data-state="running"] {
+      .request-link-status[data-state="running"],
+      .request-link-status[data-state="dispatch_waiting"] {
         color: #155a91;
         border-color: rgba(21, 90, 145, 0.22);
         background: rgba(53, 139, 214, 0.12);
+      }
+
+      .request-link-status[data-state="queued"],
+      .request-link-status[data-state="admission_queued"] {
+        color: #785615;
+        border-color: rgba(120, 86, 21, 0.22);
+        background: rgba(214, 164, 53, 0.13);
       }
 
       .request-link-status[data-state="completed"] {
@@ -8769,12 +11364,29 @@ function buildManagementHtml() {
           display: none;
         }
 
+        .queued-request-link-table-head {
+          display: none;
+        }
+
         .request-link-button {
           grid-template-columns: minmax(0, 1.45fr) minmax(118px, 0.95fr) 86px 94px;
           gap: 9px 12px;
         }
 
         .request-link-cell-label {
+          display: block;
+        }
+
+        .queued-request-link-row {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 9px 12px;
+        }
+
+        .queued-request-link-request {
+          grid-column: 1 / -1;
+        }
+
+        .queued-request-link-label {
           display: block;
         }
       }
@@ -8836,6 +11448,35 @@ function buildManagementHtml() {
         .request-link-url {
           white-space: normal;
           overflow-wrap: anywhere;
+        }
+
+        .queued-request-link-row {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 8px;
+          padding: 12px;
+        }
+
+        .queued-request-link-request {
+          grid-column: auto;
+        }
+
+        .queued-request-link-cell,
+        .queued-request-link-request {
+          text-align: left;
+        }
+
+        .request-links-queue-pagination {
+          align-items: stretch;
+          justify-content: stretch;
+        }
+
+        .request-links-queue-page-meta {
+          width: 100%;
+          text-align: left;
+        }
+
+        .request-links-queue-page-button {
+          flex: 1 1 0;
         }
 
         .request-link-dialog {
@@ -9198,6 +11839,266 @@ function buildManagementHtml() {
         font-size: 0.92em;
       }
 
+      #providerPoolSection,
+      #providerPoolSection .card-inner,
+      .provider-pool-editor-list,
+      .provider-editor,
+      .provider-editor-body,
+      .provider-account-list,
+      .provider-route-list {
+        min-width: 0;
+      }
+
+      .provider-pool-heading,
+      .provider-editor-heading,
+      .provider-subsection-heading,
+      .provider-pool-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      .provider-pool-heading h2,
+      .provider-editor-heading h3,
+      .provider-subsection-heading h4 {
+        margin: 0;
+      }
+
+      .provider-pool-revision {
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 800;
+        overflow-wrap: anywhere;
+      }
+
+      .provider-pool-root-grid,
+      .provider-editor-grid,
+      .account-editor-grid,
+      .route-editor-grid,
+      .provider-pool-runtime-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      .provider-pool-root-grid {
+        margin-top: 14px;
+      }
+
+      .provider-pool-toggle {
+        display: grid;
+        grid-template-columns: 18px minmax(0, 1fr);
+        align-items: center;
+        gap: 8px;
+        min-height: 38px;
+        padding: 8px 10px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--panel-strong);
+      }
+
+      .provider-pool-toggle input[type="checkbox"] {
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        padding: 0;
+      }
+
+      .provider-pool-toggle label {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 800;
+      }
+
+      #providerPoolSection input,
+      #providerPoolSection select {
+        min-width: 0;
+        min-height: 38px;
+        padding: 8px 10px;
+        border-radius: 6px;
+        font-size: 13px;
+      }
+
+      #providerPoolSection button {
+        min-height: 36px;
+        padding: 8px 12px;
+        border-radius: 6px;
+        font-size: 13px;
+      }
+
+      .provider-pool-field {
+        display: grid;
+        gap: 5px;
+        min-width: 0;
+      }
+
+      .provider-pool-field > label {
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 800;
+      }
+
+      .provider-pool-span-all {
+        grid-column: 1 / -1;
+      }
+
+      .provider-pool-editor-list,
+      .provider-account-list,
+      .provider-route-list,
+      .provider-pool-health-list {
+        display: grid;
+        gap: 10px;
+      }
+
+      .provider-pool-editor-list {
+        margin-top: 14px;
+      }
+
+      .provider-editor {
+        border-top: 3px solid var(--accent);
+        border-bottom: 1px solid var(--line);
+        padding: 14px 0 16px;
+      }
+
+      .provider-editor:first-child {
+        padding-top: 10px;
+      }
+
+      .provider-editor-heading {
+        margin-bottom: 12px;
+      }
+
+      .provider-editor-heading h3 {
+        min-width: 0;
+        font-size: 15px;
+        overflow-wrap: anywhere;
+      }
+
+      .provider-editor-body {
+        display: grid;
+        gap: 14px;
+      }
+
+      .provider-subsection {
+        display: grid;
+        gap: 10px;
+        padding-top: 12px;
+        border-top: 1px solid var(--line);
+      }
+
+      .provider-subsection-heading h4 {
+        font-size: 13px;
+      }
+
+      .account-editor,
+      .route-editor,
+      .provider-pool-health-entry,
+      .provider-pool-runtime-item {
+        min-width: 0;
+        padding: 10px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: color-mix(in srgb, var(--panel-strong) 82%, transparent);
+      }
+
+      .account-editor-grid,
+      .route-editor-grid {
+        align-items: end;
+      }
+
+      .provider-pool-inline-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .provider-pool-actions {
+        margin-top: 14px;
+        justify-content: flex-start;
+      }
+
+      .provider-pool-runtime,
+      .provider-pool-health {
+        margin-top: 18px;
+        padding-top: 14px;
+        border-top: 1px solid var(--line);
+      }
+
+      .provider-pool-runtime h3,
+      .provider-pool-health h3 {
+        margin: 0 0 10px;
+        font-size: 14px;
+      }
+
+      .provider-pool-runtime-item strong,
+      .provider-pool-runtime-item span,
+      .provider-pool-health-entry strong,
+      .provider-pool-health-entry span {
+        display: block;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+
+      .provider-pool-runtime-item span,
+      .provider-pool-health-entry span {
+        margin-top: 4px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .provider-pool-health-entry {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .provider-pool-empty {
+        margin: 0;
+        padding: 12px;
+        color: var(--muted);
+        border: 1px dashed var(--line);
+        border-radius: 6px;
+        font-size: 13px;
+      }
+
+      html[data-theme="dark"] .provider-pool-toggle,
+      html[data-theme="dark"] .account-editor,
+      html[data-theme="dark"] .route-editor,
+      html[data-theme="dark"] .provider-pool-health-entry,
+      html[data-theme="dark"] .provider-pool-runtime-item {
+        background: var(--panel-strong);
+        border-color: rgba(148, 163, 184, 0.18);
+      }
+
+      @media (max-width: 720px) {
+        .provider-pool-root-grid,
+        .provider-editor-grid,
+        .account-editor-grid,
+        .route-editor-grid,
+        .provider-pool-runtime-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .provider-pool-span-all {
+          grid-column: auto;
+        }
+
+        .provider-pool-health-entry {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .provider-pool-health-entry button,
+        .provider-pool-actions button,
+        .provider-pool-inline-actions button {
+          width: 100%;
+        }
+      }
+
       html[data-theme="dark"] {
         color-scheme: dark;
         --bg: #06111d;
@@ -9240,7 +12141,8 @@ function buildManagementHtml() {
         border-color: rgba(148, 163, 184, 0.16);
       }
 
-      html[data-theme="dark"] .request-links-table-head {
+      html[data-theme="dark"] .request-links-table-head,
+      html[data-theme="dark"] .queued-request-link-table-head {
         background: rgba(148, 163, 184, 0.07);
       }
 
@@ -9248,11 +12150,18 @@ function buildManagementHtml() {
         background: rgba(32, 230, 195, 0.065);
       }
 
-      html[data-theme="dark"] .request-link-status[data-state="preparing"] {
+      html[data-theme="dark"] .request-link-status[data-state="preparing"],
+      html[data-theme="dark"] .request-link-status[data-state="retry_waiting"] {
         color: #f4c86a;
       }
 
-      html[data-theme="dark"] .request-link-status[data-state="running"] {
+      html[data-theme="dark"] .request-link-status[data-state="queued"],
+      html[data-theme="dark"] .request-link-status[data-state="admission_queued"] {
+        color: #f4c86a;
+      }
+
+      html[data-theme="dark"] .request-link-status[data-state="running"],
+      html[data-theme="dark"] .request-link-status[data-state="dispatch_waiting"] {
         color: #7cc4ff;
       }
 
@@ -9426,8 +12335,9 @@ function buildManagementHtml() {
         }
 
         .theme-toggle {
-          left: 12px;
-          bottom: 12px;
+          position: static;
+          width: fit-content;
+          margin: 0 auto 12px;
           min-height: 38px;
           padding: 0 12px;
         }
@@ -9441,6 +12351,7 @@ function buildManagementHtml() {
         <a href="#topSection">顶部</a>
         <a href="#statusSection">运行状态</a>
         <a href="#rulesSection">拦截规则</a>
+        <a href="#providerPoolSection">供应商池</a>
         <a href="#reasoningBehaviorSection">行为统计</a>
         <a href="#historicalImportSection">历史导入</a>
         <a href="#modelSection">被动探针</a>
@@ -9475,12 +12386,14 @@ function buildManagementHtml() {
               <div class="stat"><label>代理请求总数</label><strong id="proxyRequestCountValue">0</strong></div>
               <div class="stat"><label>被检查响应总数</label><strong id="inspectedCountValue">0</strong></div>
               <div class="stat"><label>当前规则命中总数</label><strong id="matchedCountValue">0</strong></div>
-              <div class="stat"><label>实际拦截总数</label><strong id="blockedCountValue">0</strong></div>
-              <div class="stat"><label>实际拦截占比</label><strong id="blockedRatioValue">0.00%</strong></div>
+              <div class="stat"><label>降智拦截总数</label><strong id="blockedCountValue">0</strong></div>
+              <div class="stat"><label>降智拦截占比</label><strong id="blockedRatioValue">0.00%</strong></div>
               <div class="stat"><label>流式规则命中</label><strong id="matchedStreamingCountValue">0</strong></div>
               <div class="stat"><label>非流式规则命中</label><strong id="matchedNonStreamingCountValue">0</strong></div>
-              <div class="stat"><label>流式实际拦截</label><strong id="blockedStreamingCountValue">0</strong></div>
-              <div class="stat"><label>非流式实际拦截</label><strong id="blockedNonStreamingCountValue">0</strong></div>
+              <div class="stat"><label>流式降智拦截</label><strong id="blockedStreamingCountValue">0</strong></div>
+              <div class="stat"><label>非流式降智拦截</label><strong id="blockedNonStreamingCountValue">0</strong></div>
+              <div class="stat"><label>流式重试拦截</label><strong id="retryBlockedStreamingCountValue">0</strong></div>
+              <div class="stat"><label>非流式重试拦截</label><strong id="retryBlockedNonStreamingCountValue">0</strong></div>
               <div class="stat"><label>续写次数</label><strong id="continuationRecoveryCountValue">0</strong></div>
               <div class="stat"><label>续写成功率</label><strong id="continuationRecoverySuccessRatioValue">0.00%</strong></div>
             </div>
@@ -9550,7 +12463,7 @@ function buildManagementHtml() {
                 <div class="setting-group-title">重试与范围</div>
                 <div class="setting-row">
                   <div class="field compact-config-field">
-                    <label for="guardRetryAttemptsInput">命中后最大内部尝试次数</label>
+                    <label for="guardRetryAttemptsInput">命中后共享内部追加尝试次数</label>
                     <input id="guardRetryAttemptsInput" name="guard_retry_attempts" type="number" min="0" step="1" required />
                   </div>
                   <div class="field compact-config-field">
@@ -9558,7 +12471,7 @@ function buildManagementHtml() {
                     <input id="statusCodeInput" name="non_stream_status_code" type="number" min="100" max="599" />
                   </div>
                 </div>
-                <div class="hint">reasoning、续写恢复与首个有效输出超时共用这里的次数；六组错误重试使用各自的独立次数。0 表示本组保护不做内部追加尝试。</div>
+                <div class="hint">reasoning、续写恢复与首个有效输出超时共用这里的次数；六组错误重试各自使用独立次数；Provider Pool 切换另受“每轮切换上限”和“每请求切换上限”约束。0 表示本组保护不做内部追加尝试。</div>
                 <div class="field rule-mode-field">
                   <label>拦截范围</label>
                   <div class="inline-toggle rule-mode-toggle">
@@ -9715,9 +12628,116 @@ function buildManagementHtml() {
                 <div class="hint">0 表示单独关闭该阈值；启用后至少填写一个大于 0 的阈值。总 deadline 跨内部重试不重置。</div>
               </div>
 
+              <div class="setting-group">
+                <div class="setting-group-title">观测存储与日志</div>
+                <div class="field compact-config-field">
+                  <label for="observabilityPersistenceModeSelect">analytics 与拦截错误存储方式</label>
+                  <select id="observabilityPersistenceModeSelect" name="observability.persistence_mode">
+                    <option value="lightweight">只放内存（重启清空）</option>
+                    <option value="audit">审计写入硬盘（重启保留）</option>
+                  </select>
+                  <div class="hint" id="observabilityModeHint"></div>
+                </div>
+
+                <div class="setting-group-title">analytics 批量写入</div>
+                <div class="setting-row">
+                  <div class="field compact-config-field">
+                    <label for="analyticsFlushSampleThresholdInput">攒够样本数</label>
+                    <input id="analyticsFlushSampleThresholdInput" type="number" min="1" max="10000" step="1" required data-observability-audit-control />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="analyticsFlushMegabytesInput">攒够大小（MB）</label>
+                    <input id="analyticsFlushMegabytesInput" type="number" min="0.0625" max="128" step="any" required data-observability-audit-control />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="analyticsFlushSecondsInput">最长等待（秒）</label>
+                    <input id="analyticsFlushSecondsInput" type="number" min="0.1" max="60" step="0.1" required data-observability-audit-control />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="analyticsMemoryMegabytesInput">内存上限（MB）</label>
+                    <input id="analyticsMemoryMegabytesInput" type="number" min="1" max="256" step="0.5" required data-observability-audit-control />
+                  </div>
+                </div>
+
+                <div class="setting-group-title">拦截错误批量写入</div>
+                <div class="setting-row">
+                  <div class="field compact-config-field">
+                    <label for="interceptErrorsFlushRecordThresholdInput">攒够记录数</label>
+                    <input id="interceptErrorsFlushRecordThresholdInput" type="number" min="1" max="1000" step="1" required data-observability-audit-control />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="interceptErrorsFlushMegabytesInput">攒够大小（MB）</label>
+                    <input id="interceptErrorsFlushMegabytesInput" type="number" min="0.015625" max="32" step="any" required data-observability-audit-control />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="interceptErrorsFlushSecondsInput">最长等待（秒）</label>
+                    <input id="interceptErrorsFlushSecondsInput" type="number" min="0.1" max="60" step="0.1" required data-observability-audit-control />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="interceptErrorsMemoryMegabytesInput">内存上限（MB）</label>
+                    <input id="interceptErrorsMemoryMegabytesInput" type="number" min="0.25" max="64" step="0.25" required data-observability-audit-control />
+                  </div>
+                </div>
+
+                <div class="setting-group-title">gateway.log 批量写入</div>
+                <div class="setting-row">
+                  <div class="field compact-config-field">
+                    <label for="logFlushKilobytesInput">攒够大小（KB）</label>
+                    <input id="logFlushKilobytesInput" type="number" min="1" max="4096" step="1" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="logFlushSecondsInput">最长等待（秒）</label>
+                    <input id="logFlushSecondsInput" type="number" min="0.05" max="10" step="0.05" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="logMaxFileMegabytesInput">单文件上限（MB）</label>
+                    <input id="logMaxFileMegabytesInput" type="number" min="0.0625" max="512" step="any" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="logRetentionMegabytesInput">总保留上限（MB）</label>
+                    <input id="logRetentionMegabytesInput" type="number" min="0.125" max="2048" step="any" required />
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="logQueueMegabytesInput">慢盘待写上限（MB）</label>
+                    <input id="logQueueMegabytesInput" type="number" min="0.0625" max="64" step="any" required />
+                  </div>
+                </div>
+              </div>
+
               <div class="inline-toggle rule-mode-toggle">
                 <input id="logMatchInput" name="log_match" type="checkbox" />
                 <label for="logMatchInput">log_match 命中时写日志</label>
+              </div>
+
+              <div class="setting-group">
+                <div class="setting-group-title">请求并发</div>
+                <div class="setting-row">
+                  <div class="field compact-config-field">
+                    <div class="retry-policy-switch">
+                      <input
+                        id="maxConcurrentRequestsEnabledInput"
+                        name="max_concurrent_requests_enabled"
+                        type="checkbox"
+                        role="switch"
+                      />
+                      <label for="maxConcurrentRequestsEnabledInput">启用并发上限</label>
+                    </div>
+                    <div class="hint" id="maxConcurrentRequestsHint"></div>
+                  </div>
+                  <div class="field compact-config-field">
+                    <label for="maxConcurrentRequestsInput">允许同时执行的请求数</label>
+                    <input
+                      id="maxConcurrentRequestsInput"
+                      name="max_concurrent_requests"
+                      type="number"
+                      min="1"
+                      max="64"
+                      step="1"
+                      required
+                    />
+                    <div class="hint">允许范围 1-64。</div>
+                  </div>
+                </div>
               </div>
 
               <div class="field compact-config-field">
@@ -9735,6 +12755,82 @@ function buildManagementHtml() {
             <p class="footnote">
               点击“恢复”后，gateway 会停掉，所以这个页面会失联。这是预期行为，不是报错。
             </p>
+          </div>
+        </section>
+        <section class="card wide-card" id="providerPoolSection">
+          <div class="card-inner">
+            <div class="provider-pool-heading">
+              <h2>供应商池</h2>
+              <span class="provider-pool-revision" id="providerPoolRevisionValue">配置版本 -</span>
+            </div>
+            <div class="provider-pool-root-grid">
+              <div class="provider-pool-toggle">
+                <input id="providerPoolEnabledInput" type="checkbox" />
+                <label for="providerPoolEnabledInput">启用供应商池</label>
+              </div>
+              <div class="provider-pool-field">
+                <label for="providerPoolSelectionModeSelect">调度模式</label>
+                <select id="providerPoolSelectionModeSelect">
+                  <option value="priority_overflow">priority_overflow</option>
+                  <option value="weighted_share">weighted_share</option>
+                </select>
+              </div>
+              <div class="provider-pool-toggle">
+                <input id="providerPoolFetchEnabledInput" type="checkbox" />
+                <label for="providerPoolFetchEnabledInput">启用全局 Fetch 并发</label>
+              </div>
+              <div class="provider-pool-field">
+                <label for="providerPoolFetchLimitInput">全局 Fetch 并发</label>
+                <input id="providerPoolFetchLimitInput" type="number" min="1" max="256" step="1" />
+              </div>
+              <div class="provider-pool-field">
+                <label for="providerPoolMaxQueuedRequestsInput">Admission waiter 上限</label>
+                <input id="providerPoolMaxQueuedRequestsInput" type="number" min="1" max="${PROVIDER_POOL_MAX_QUEUED_REQUESTS}" step="1" />
+              </div>
+              <div class="provider-pool-field">
+                <label for="providerPoolMaxSwitchesRoundInput">每轮切换上限</label>
+                <input id="providerPoolMaxSwitchesRoundInput" type="number" min="0" max="32" step="1" />
+              </div>
+              <div class="provider-pool-field">
+                <label for="providerPoolMaxSwitchesRequestInput">每请求切换上限</label>
+                <input id="providerPoolMaxSwitchesRequestInput" type="number" min="0" max="128" step="1" />
+              </div>
+              <div class="provider-pool-toggle">
+                <input id="providerPoolModelRoutingEnabledInput" type="checkbox" />
+                <label for="providerPoolModelRoutingEnabledInput">启用模型路由</label>
+              </div>
+              <div class="provider-pool-toggle">
+                <input id="providerPoolCooldownEnabledInput" type="checkbox" />
+                <label for="providerPoolCooldownEnabledInput">启用错误冷却</label>
+              </div>
+              <div class="provider-pool-toggle">
+                <input id="providerPoolCircuitBreakerEnabledInput" type="checkbox" />
+                <label for="providerPoolCircuitBreakerEnabledInput">启用熔断</label>
+              </div>
+              <div class="provider-pool-toggle">
+                <input id="providerPoolAffinityEnabledInput" type="checkbox" />
+                <label for="providerPoolAffinityEnabledInput">启用 Responses Affinity</label>
+              </div>
+              <div class="provider-pool-field">
+                <label for="providerPoolAffinityMaxEntriesInput">Affinity 内存条目上限</label>
+                <input id="providerPoolAffinityMaxEntriesInput" type="number" min="1" max="1000000" step="1" />
+              </div>
+            </div>
+            <div class="provider-pool-actions">
+              <button class="primary" id="providerPoolAddProviderButton" type="button">添加供应商</button>
+              <button class="primary" id="providerPoolSaveButton" type="button">保存供应商池</button>
+              <button class="secondary" id="providerPoolRefreshButton" type="button">刷新服务端配置</button>
+            </div>
+            <div class="message" id="providerPoolMessage" aria-live="polite"></div>
+            <div class="provider-pool-editor-list" id="providerPoolProviders"></div>
+            <div class="provider-pool-runtime">
+              <h3>实时调度</h3>
+              <div class="provider-pool-runtime-grid" id="providerPoolRuntimeSummary"></div>
+            </div>
+            <div class="provider-pool-health">
+              <h3>冷却与熔断</h3>
+              <div class="provider-pool-health-list" id="providerPoolHealthList"></div>
+            </div>
           </div>
         </section>
         <section class="card wide-card" id="logsSection">
@@ -9755,7 +12851,7 @@ function buildManagementHtml() {
                   </h3>
                   <p class="request-links-concurrency">
                     当前并发
-                    <strong id="requestLinksActiveProxyCount" aria-live="polite">0</strong>
+                    <strong id="requestLinksActiveProxyCount" aria-live="polite">0 / 15</strong>
                   </p>
                 </div>
                 <div class="request-links-table">
@@ -9773,6 +12869,45 @@ function buildManagementHtml() {
                   <ol class="request-links-list" id="requestLinksActiveList">
                     <li class="request-link-empty">正在读取请求链接...</li>
                   </ol>
+                </div>
+              </section>
+              <section class="request-links-group" data-request-links-group="queued" aria-labelledby="requestLinksQueuedTitle">
+                <div class="request-links-group-heading">
+                  <h3 class="request-links-group-title" id="requestLinksQueuedTitle">
+                    排队中
+                    <span class="request-links-group-count"><strong id="requestLinksQueuedCount">0</strong> 条</span>
+                  </h3>
+                </div>
+                <div class="request-links-table">
+                  <div class="queued-request-link-table-head" aria-hidden="true">
+                    <span>请求</span>
+                    <span>状态</span>
+                    <span>位置</span>
+                    <span>已等待</span>
+                    <span>进入队列时间</span>
+                  </div>
+                  <ol class="request-links-list" id="requestLinksQueuedList">
+                    <li class="request-link-empty">正在读取排队请求...</li>
+                  </ol>
+                </div>
+                <div class="request-links-queue-pagination" aria-label="排队请求分页">
+                  <p class="request-links-queue-page-meta" id="requestLinksQueuePageMeta">当前没有排队请求。</p>
+                  <button
+                    class="request-links-queue-page-button"
+                    id="requestLinksQueuePreviousButton"
+                    type="button"
+                    data-request-links-queue-page="previous"
+                    title="查看上一页排队请求"
+                    disabled
+                  >上一页</button>
+                  <button
+                    class="request-links-queue-page-button"
+                    id="requestLinksQueueNextButton"
+                    type="button"
+                    data-request-links-queue-page="next"
+                    title="查看下一页排队请求"
+                    disabled
+                  >下一页</button>
                 </div>
               </section>
               <section class="request-links-group" data-request-links-group="success" aria-labelledby="requestLinksSuccessTitle">
@@ -10390,6 +13525,9 @@ function buildManagementHtml() {
         streamActionDisconnectInput: document.getElementById('streamActionDisconnectInput'),
         streamActionContinuationRecoveryInput: document.getElementById('streamActionContinuationRecoveryInput'),
         endpointsInput: document.getElementById('endpointsInput'),
+        maxConcurrentRequestsEnabledInput: document.getElementById('maxConcurrentRequestsEnabledInput'),
+        maxConcurrentRequestsInput: document.getElementById('maxConcurrentRequestsInput'),
+        maxConcurrentRequestsHint: document.getElementById('maxConcurrentRequestsHint'),
         statusCodeInput: document.getElementById('statusCodeInput'),
         guardRetryAttemptsInput: document.getElementById('guardRetryAttemptsInput'),
         capacityErrorActionSelect: document.getElementById('capacityErrorActionSelect'),
@@ -10417,6 +13555,21 @@ function buildManagementHtml() {
         firstProgressActionSelect: document.getElementById('firstProgressActionSelect'),
         totalTimeoutMsInput: document.getElementById('totalTimeoutMsInput'),
         logMatchInput: document.getElementById('logMatchInput'),
+        observabilityPersistenceModeSelect: document.getElementById('observabilityPersistenceModeSelect'),
+        observabilityModeHint: document.getElementById('observabilityModeHint'),
+        analyticsFlushSampleThresholdInput: document.getElementById('analyticsFlushSampleThresholdInput'),
+        analyticsFlushMegabytesInput: document.getElementById('analyticsFlushMegabytesInput'),
+        analyticsFlushSecondsInput: document.getElementById('analyticsFlushSecondsInput'),
+        analyticsMemoryMegabytesInput: document.getElementById('analyticsMemoryMegabytesInput'),
+        interceptErrorsFlushRecordThresholdInput: document.getElementById('interceptErrorsFlushRecordThresholdInput'),
+        interceptErrorsFlushMegabytesInput: document.getElementById('interceptErrorsFlushMegabytesInput'),
+        interceptErrorsFlushSecondsInput: document.getElementById('interceptErrorsFlushSecondsInput'),
+        interceptErrorsMemoryMegabytesInput: document.getElementById('interceptErrorsMemoryMegabytesInput'),
+        logFlushKilobytesInput: document.getElementById('logFlushKilobytesInput'),
+        logFlushSecondsInput: document.getElementById('logFlushSecondsInput'),
+        logMaxFileMegabytesInput: document.getElementById('logMaxFileMegabytesInput'),
+        logRetentionMegabytesInput: document.getElementById('logRetentionMegabytesInput'),
+        logQueueMegabytesInput: document.getElementById('logQueueMegabytesInput'),
         probeTargetFamily54Input: document.getElementById('probeTargetFamily54Input'),
         probeTargetFamily55Input: document.getElementById('probeTargetFamily55Input'),
         probeTargetFamily56SolInput: document.getElementById('probeTargetFamily56SolInput'),
@@ -10428,6 +13581,26 @@ function buildManagementHtml() {
         probeRunButton: document.getElementById('probeRunButton'),
         restoreButton: document.getElementById('restoreButton'),
         messageBox: document.getElementById('messageBox'),
+        providerPoolEnabledInput: document.getElementById('providerPoolEnabledInput'),
+        providerPoolSelectionModeSelect: document.getElementById('providerPoolSelectionModeSelect'),
+        providerPoolFetchEnabledInput: document.getElementById('providerPoolFetchEnabledInput'),
+        providerPoolFetchLimitInput: document.getElementById('providerPoolFetchLimitInput'),
+        providerPoolMaxQueuedRequestsInput: document.getElementById('providerPoolMaxQueuedRequestsInput'),
+        providerPoolMaxSwitchesRoundInput: document.getElementById('providerPoolMaxSwitchesRoundInput'),
+        providerPoolMaxSwitchesRequestInput: document.getElementById('providerPoolMaxSwitchesRequestInput'),
+        providerPoolModelRoutingEnabledInput: document.getElementById('providerPoolModelRoutingEnabledInput'),
+        providerPoolCooldownEnabledInput: document.getElementById('providerPoolCooldownEnabledInput'),
+        providerPoolCircuitBreakerEnabledInput: document.getElementById('providerPoolCircuitBreakerEnabledInput'),
+        providerPoolAffinityEnabledInput: document.getElementById('providerPoolAffinityEnabledInput'),
+        providerPoolAffinityMaxEntriesInput: document.getElementById('providerPoolAffinityMaxEntriesInput'),
+        providerPoolAddProviderButton: document.getElementById('providerPoolAddProviderButton'),
+        providerPoolSaveButton: document.getElementById('providerPoolSaveButton'),
+        providerPoolRefreshButton: document.getElementById('providerPoolRefreshButton'),
+        providerPoolMessage: document.getElementById('providerPoolMessage'),
+        providerPoolRevisionValue: document.getElementById('providerPoolRevisionValue'),
+        providerPoolProviders: document.getElementById('providerPoolProviders'),
+        providerPoolRuntimeSummary: document.getElementById('providerPoolRuntimeSummary'),
+        providerPoolHealthList: document.getElementById('providerPoolHealthList'),
         listenValue: document.getElementById('listenValue'),
         upstreamValue: document.getElementById('upstreamValue'),
         providerValue: document.getElementById('providerValue'),
@@ -10444,6 +13617,8 @@ function buildManagementHtml() {
         matchedNonStreamingCountValue: document.getElementById('matchedNonStreamingCountValue'),
         blockedStreamingCountValue: document.getElementById('blockedStreamingCountValue'),
         blockedNonStreamingCountValue: document.getElementById('blockedNonStreamingCountValue'),
+        retryBlockedStreamingCountValue: document.getElementById('retryBlockedStreamingCountValue'),
+        retryBlockedNonStreamingCountValue: document.getElementById('retryBlockedNonStreamingCountValue'),
         continuationRecoveryCountValue: document.getElementById('continuationRecoveryCountValue'),
         continuationRecoverySuccessRatioValue: document.getElementById('continuationRecoverySuccessRatioValue'),
         modelMatchRatioValue: document.getElementById('modelMatchRatioValue'),
@@ -10525,10 +13700,15 @@ function buildManagementHtml() {
         requestLinksActiveList: document.getElementById('requestLinksActiveList'),
         requestLinksSuccessList: document.getElementById('requestLinksSuccessList'),
         requestLinksFailureList: document.getElementById('requestLinksFailureList'),
+        requestLinksQueuedList: document.getElementById('requestLinksQueuedList'),
         requestLinksActiveCount: document.getElementById('requestLinksActiveCount'),
         requestLinksSuccessCount: document.getElementById('requestLinksSuccessCount'),
         requestLinksFailureCount: document.getElementById('requestLinksFailureCount'),
+        requestLinksQueuedCount: document.getElementById('requestLinksQueuedCount'),
         requestLinksActiveProxyCount: document.getElementById('requestLinksActiveProxyCount'),
+        requestLinksQueuePageMeta: document.getElementById('requestLinksQueuePageMeta'),
+        requestLinksQueuePreviousButton: document.getElementById('requestLinksQueuePreviousButton'),
+        requestLinksQueueNextButton: document.getElementById('requestLinksQueueNextButton'),
         interceptErrorsMeta: document.getElementById('interceptErrorsMeta'),
         interceptErrorsList: document.getElementById('interceptErrorsList'),
         requestLinkDetailDialog: document.getElementById('requestLinkDetailDialog'),
@@ -10543,10 +13723,21 @@ function buildManagementHtml() {
       };
       const themeStorageKey = 'codexRetryGatewayTheme';
       let hasLoadedForm = false;
+      let providerPoolDraft = null;
+      let providerPoolRevision = null;
+      let providerPoolDirty = false;
+      let providerPoolCredentialStates = new WeakMap();
+      let providerPoolPersistedProviderIds = new Set();
+      let providerPoolPersistedAccountKeys = new Set();
+      let providerPoolPersistedRouteKeys = new Set();
+      let providerPoolNewIdSequence = 1;
       let lastLogSeq = 0;
       let lastGatewayStartedAt = null;
       let logsNeedFullReload = false;
       let pollTimer = null;
+      let historicalRefreshTimer = null;
+      let livePollInFlight = false;
+      let historicalRefreshInFlight = false;
       let stoppedByRestore = false;
       let reloadingForGatewayRestart = false;
       let suspiciousSamplesSignature = '';
@@ -10560,6 +13751,9 @@ function buildManagementHtml() {
       let historicalImportPollTimer = null;
       let openRequestLinkDetailSeq = null;
       let requestLinkDetailLoadSequence = 0;
+      const requestLinksQueuePageSize = 100;
+      let requestLinksQueueOffset = 0;
+      let requestLinksQueueLimit = requestLinksQueuePageSize;
       const openSuspiciousEvidenceSampleKeys = new Set();
       const openProbeEvidenceSampleKeys = new Set();
       const openInterceptErrorGroupKeys = new Set();
@@ -10624,6 +13818,862 @@ function buildManagementHtml() {
       function setMessage(text, tone) {
         refs.messageBox.textContent = text || '';
         refs.messageBox.dataset.tone = tone || '';
+      }
+
+      function setProviderPoolMessage(text, tone) {
+        refs.providerPoolMessage.textContent = text || '';
+        refs.providerPoolMessage.dataset.tone = tone || '';
+      }
+
+      function cloneProviderPoolUiValue(value) {
+        return JSON.parse(JSON.stringify(value));
+      }
+
+      function providerPoolAccountKey(providerId, accountId) {
+        return String(providerId || '') + '/' + String(accountId || '');
+      }
+
+      function providerPoolRouteKey(providerId, routeId) {
+        return String(providerId || '') + '/' + String(routeId || '');
+      }
+
+      function markProviderPoolDirty() {
+        providerPoolDirty = true;
+        refs.providerPoolRevisionValue.textContent =
+          '配置版本 ' + String(providerPoolRevision ?? '-') + ' · 有未保存修改';
+      }
+
+      function createProviderPoolField(labelText, control, options = {}) {
+        const field = document.createElement('div');
+        field.className = 'provider-pool-field' + (options.spanAll ? ' provider-pool-span-all' : '');
+        const label = document.createElement('label');
+        label.textContent = labelText;
+        const controlId = 'providerPoolDynamicControl' + String(providerPoolNewIdSequence++);
+        control.id = controlId;
+        label.htmlFor = controlId;
+        field.append(label, control);
+        if (options.note) {
+          const note = document.createElement('span');
+          note.className = 'hint';
+          note.textContent = options.note;
+          field.appendChild(note);
+        }
+        return field;
+      }
+
+      function createProviderPoolInput(attributeName, fieldName, value, options = {}) {
+        const input = document.createElement('input');
+        input.type = options.type || 'text';
+        input.setAttribute(attributeName, fieldName);
+        input.value = value === null || value === undefined ? '' : String(value);
+        if (options.readOnly) input.readOnly = true;
+        if (options.min !== undefined) input.min = String(options.min);
+        if (options.max !== undefined) input.max = String(options.max);
+        if (options.step !== undefined) input.step = String(options.step);
+        if (options.autocomplete) input.autocomplete = options.autocomplete;
+        return input;
+      }
+
+      function createProviderPoolSelect(attributeName, fieldName, value, choices) {
+        const select = document.createElement('select');
+        select.setAttribute(attributeName, fieldName);
+        for (const choice of choices) {
+          const option = document.createElement('option');
+          option.value = choice.value;
+          option.textContent = choice.label;
+          select.appendChild(option);
+        }
+        select.value = String(value ?? choices[0]?.value ?? '');
+        return select;
+      }
+
+      function createProviderPoolToggle(attributeName, fieldName, labelText, checked) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'provider-pool-toggle';
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = Boolean(checked);
+        input.setAttribute(attributeName, fieldName);
+        const controlId = 'providerPoolDynamicToggle' + String(providerPoolNewIdSequence++);
+        input.id = controlId;
+        const label = document.createElement('label');
+        label.htmlFor = controlId;
+        label.textContent = labelText;
+        wrapper.append(input, label);
+        return wrapper;
+      }
+
+      function createProviderPoolActionButton(label, action, tone = 'secondary') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = tone;
+        button.setAttribute('data-action', action);
+        button.textContent = label;
+        return button;
+      }
+
+      function providerPoolNumericValue(value) {
+        const parsed = Number.parseInt(String(value), 10);
+        return Number.isSafeInteger(parsed) ? parsed : null;
+      }
+
+      function createProviderPoolAccountEditor(provider, account, providerIndex, accountIndex) {
+        const editor = document.createElement('div');
+        editor.className = 'account-editor';
+        editor.setAttribute('data-account-editor', '');
+        editor.setAttribute('data-account-id', String(account.id || ''));
+        editor.dataset.providerIndex = String(providerIndex);
+        editor.dataset.accountIndex = String(accountIndex);
+        const grid = document.createElement('div');
+        grid.className = 'account-editor-grid';
+        const accountKey = providerPoolAccountKey(provider.id, account.id);
+        const persisted = providerPoolPersistedAccountKeys.has(accountKey);
+        grid.append(
+          createProviderPoolField(
+            '账号 ID',
+            createProviderPoolInput('data-account-field', 'id', account.id, { readOnly: persisted }),
+          ),
+          createProviderPoolField(
+            '账号名称',
+            createProviderPoolInput('data-account-field', 'name', account.name),
+          ),
+          createProviderPoolToggle('data-account-field', 'enabled', '启用账号', account.enabled !== false),
+          createProviderPoolField(
+            '账号并发',
+            createProviderPoolInput('data-account-field', 'max_concurrency', account.max_concurrency, {
+              type: 'number', min: 1, max: 256, step: 1,
+            }),
+          ),
+          createProviderPoolField(
+            'State Scope ID',
+            createProviderPoolInput('data-account-field', 'state_scope_id', account.state_scope_id),
+          ),
+        );
+        const credentialState = providerPoolCredentialStates.get(account) || {
+          op: persisted ? 'keep' : 'replace',
+          value: '',
+        };
+        providerPoolCredentialStates.set(account, credentialState);
+        const credentialChoices = persisted
+          ? [
+              { value: 'keep', label: '保留现有密钥' },
+              { value: 'replace', label: '替换密钥' },
+              { value: 'clear', label: '清除密钥' },
+            ]
+          : [
+              { value: 'replace', label: '设置新密钥' },
+              { value: 'clear', label: '保持未配置' },
+            ];
+        const credentialOp = createProviderPoolSelect(
+          'data-account-field',
+          'credential_op',
+          credentialState.op,
+          credentialChoices,
+        );
+        const credentialValue = createProviderPoolInput(
+          'data-account-field',
+          'credential_value',
+          credentialState.value,
+          { type: 'password', autocomplete: 'new-password' },
+        );
+        credentialValue.disabled = credentialState.op !== 'replace';
+        grid.append(
+          createProviderPoolField(
+            '密钥操作',
+            credentialOp,
+            {
+              note: account.credential_configured
+                ? '已配置 ' + String(account.credential_preview || '')
+                : '当前未配置',
+            },
+          ),
+          createProviderPoolField('密钥值', credentialValue),
+        );
+        const actions = document.createElement('div');
+        actions.className = 'provider-pool-inline-actions provider-pool-span-all';
+        actions.appendChild(createProviderPoolActionButton('删除账号', 'remove-account'));
+        grid.appendChild(actions);
+        editor.appendChild(grid);
+        return editor;
+      }
+
+      function createProviderPoolRouteEditor(provider, route, providerIndex, routeIndex) {
+        const editor = document.createElement('div');
+        editor.className = 'route-editor';
+        editor.setAttribute('data-route-editor', '');
+        editor.setAttribute('data-route-id', String(route.id || ''));
+        editor.dataset.providerIndex = String(providerIndex);
+        editor.dataset.routeIndex = String(routeIndex);
+        const grid = document.createElement('div');
+        grid.className = 'route-editor-grid';
+        const persisted = providerPoolPersistedRouteKeys.has(
+          providerPoolRouteKey(provider.id, route.id),
+        );
+        grid.append(
+          createProviderPoolField(
+            '路由 ID',
+            createProviderPoolInput('data-route-field', 'id', route.id, { readOnly: persisted }),
+          ),
+          createProviderPoolField(
+            '请求模型',
+            createProviderPoolInput(
+              'data-route-field',
+              'requested_model',
+              route.requested_model,
+            ),
+          ),
+          createProviderPoolField(
+            '上游模型',
+            createProviderPoolInput('data-route-field', 'routed_model', route.routed_model),
+          ),
+        );
+        const actions = document.createElement('div');
+        actions.className = 'provider-pool-inline-actions';
+        actions.appendChild(createProviderPoolActionButton('删除路由', 'remove-route'));
+        grid.appendChild(actions);
+        editor.appendChild(grid);
+        return editor;
+      }
+
+      function createProviderPoolProviderEditor(provider, providerIndex) {
+        const editor = document.createElement('section');
+        editor.className = 'provider-editor';
+        editor.setAttribute('data-provider-editor', '');
+        editor.setAttribute('data-provider-id', String(provider.id || ''));
+        editor.dataset.providerIndex = String(providerIndex);
+        const heading = document.createElement('div');
+        heading.className = 'provider-editor-heading';
+        const title = document.createElement('h3');
+        title.textContent = provider.name || provider.id || '未命名供应商';
+        heading.append(
+          title,
+          createProviderPoolActionButton('删除供应商', 'remove-provider'),
+        );
+
+        const body = document.createElement('div');
+        body.className = 'provider-editor-body';
+        const grid = document.createElement('div');
+        grid.className = 'provider-editor-grid';
+        const persisted = providerPoolPersistedProviderIds.has(String(provider.id || ''));
+        grid.append(
+          createProviderPoolField(
+            '供应商 ID',
+            createProviderPoolInput('data-provider-field', 'id', provider.id, { readOnly: persisted }),
+          ),
+          createProviderPoolField(
+            '供应商名称',
+            createProviderPoolInput('data-provider-field', 'name', provider.name),
+          ),
+          createProviderPoolToggle('data-provider-field', 'enabled', '启用供应商', provider.enabled !== false),
+          createProviderPoolField(
+            'Base URL',
+            createProviderPoolInput('data-provider-field', 'base_url', provider.base_url),
+            { spanAll: true },
+          ),
+          createProviderPoolField(
+            '优先级',
+            createProviderPoolInput('data-provider-field', 'priority', provider.priority, {
+              type: 'number', min: 0, max: 100000, step: 1,
+            }),
+          ),
+          createProviderPoolField(
+            '权重',
+            createProviderPoolInput('data-provider-field', 'weight', provider.weight, {
+              type: 'number', min: 1, max: 10000, step: 1,
+            }),
+          ),
+          createProviderPoolField(
+            '供应商并发',
+            createProviderPoolInput('data-provider-field', 'max_concurrency', provider.max_concurrency, {
+              type: 'number', min: 1, max: 256, step: 1,
+            }),
+          ),
+          createProviderPoolField(
+            'State Namespace',
+            createProviderPoolInput('data-provider-field', 'state_namespace', provider.state_namespace),
+          ),
+          createProviderPoolField(
+            '冷却覆盖',
+            createProviderPoolSelect(
+              'data-provider-field',
+              'cooldown_mode',
+              provider.cooldown_mode,
+              [
+                { value: 'inherit', label: 'inherit' },
+                { value: 'disabled', label: 'disabled' },
+              ],
+            ),
+          ),
+          createProviderPoolField(
+            '熔断覆盖',
+            createProviderPoolSelect(
+              'data-provider-field',
+              'circuit_breaker_mode',
+              provider.circuit_breaker_mode,
+              [
+                { value: 'inherit', label: 'inherit' },
+                { value: 'disabled', label: 'disabled' },
+              ],
+            ),
+          ),
+          createProviderPoolField(
+            '未映射模型',
+            createProviderPoolSelect(
+              'data-provider-field',
+              'unmapped_policy',
+              provider.model_routing?.unmapped_policy,
+              [
+                { value: 'passthrough', label: 'passthrough' },
+                { value: 'strict', label: 'strict' },
+              ],
+            ),
+          ),
+          createProviderPoolField(
+            'Previous ID 不存在错误码',
+            createProviderPoolInput(
+              'data-provider-field',
+              'responses_state_not_found_codes',
+              Array.isArray(provider.responses_state_not_found_codes)
+                ? provider.responses_state_not_found_codes.join(', ')
+                : '',
+            ),
+            { spanAll: true },
+          ),
+        );
+        body.appendChild(grid);
+
+        const accountSection = document.createElement('div');
+        accountSection.className = 'provider-subsection';
+        const accountHeading = document.createElement('div');
+        accountHeading.className = 'provider-subsection-heading';
+        const accountTitle = document.createElement('h4');
+        accountTitle.textContent = '账号池';
+        accountHeading.append(
+          accountTitle,
+          createProviderPoolActionButton('添加账号', 'add-account', 'primary'),
+        );
+        const accountList = document.createElement('div');
+        accountList.className = 'provider-account-list';
+        for (const [accountIndex, account] of (provider.accounts || []).entries()) {
+          accountList.appendChild(
+            createProviderPoolAccountEditor(provider, account, providerIndex, accountIndex),
+          );
+        }
+        if (!accountList.childElementCount) {
+          const empty = document.createElement('p');
+          empty.className = 'provider-pool-empty';
+          empty.textContent = '暂无账号';
+          accountList.appendChild(empty);
+        }
+        accountSection.append(accountHeading, accountList);
+
+        const routeSection = document.createElement('div');
+        routeSection.className = 'provider-subsection';
+        const routeHeading = document.createElement('div');
+        routeHeading.className = 'provider-subsection-heading';
+        const routeTitle = document.createElement('h4');
+        routeTitle.textContent = '模型路由';
+        routeHeading.append(
+          routeTitle,
+          createProviderPoolActionButton('添加路由', 'add-route', 'primary'),
+        );
+        const routeList = document.createElement('div');
+        routeList.className = 'provider-route-list';
+        for (const [routeIndex, route] of (provider.model_routing?.routes || []).entries()) {
+          routeList.appendChild(
+            createProviderPoolRouteEditor(provider, route, providerIndex, routeIndex),
+          );
+        }
+        if (!routeList.childElementCount) {
+          const empty = document.createElement('p');
+          empty.className = 'provider-pool-empty';
+          empty.textContent = '暂无模型路由';
+          routeList.appendChild(empty);
+        }
+        routeSection.append(routeHeading, routeList);
+        body.append(accountSection, routeSection);
+        editor.append(heading, body);
+        return editor;
+      }
+
+      function renderProviderPoolEditors() {
+        refs.providerPoolProviders.replaceChildren();
+        const providers = Array.isArray(providerPoolDraft?.providers)
+          ? providerPoolDraft.providers
+          : [];
+        providers.forEach((provider, providerIndex) => {
+          refs.providerPoolProviders.appendChild(
+            createProviderPoolProviderEditor(provider, providerIndex),
+          );
+        });
+        if (!providers.length) {
+          const empty = document.createElement('p');
+          empty.className = 'provider-pool-empty';
+          empty.textContent = '暂无供应商';
+          refs.providerPoolProviders.appendChild(empty);
+        }
+      }
+
+      function fillProviderPoolRootControls() {
+        const pool = providerPoolDraft || {};
+        refs.providerPoolEnabledInput.checked = pool.enabled === true;
+        refs.providerPoolSelectionModeSelect.value =
+          pool.selection?.mode === 'weighted_share' ? 'weighted_share' : 'priority_overflow';
+        refs.providerPoolFetchEnabledInput.checked =
+          pool.upstream_fetch_concurrency?.enabled !== false;
+        refs.providerPoolFetchLimitInput.value = String(
+          pool.upstream_fetch_concurrency?.limit ?? 15,
+        );
+        refs.providerPoolMaxQueuedRequestsInput.value = String(pool.max_queued_requests ?? 100);
+        refs.providerPoolMaxSwitchesRoundInput.value = String(
+          pool.selection?.max_provider_switches_per_round ?? 2,
+        );
+        refs.providerPoolMaxSwitchesRequestInput.value = String(
+          pool.selection?.max_provider_switches_per_request ?? 8,
+        );
+        refs.providerPoolModelRoutingEnabledInput.checked = pool.model_routing?.enabled === true;
+        refs.providerPoolCooldownEnabledInput.checked = pool.cooldown?.enabled !== false;
+        refs.providerPoolCircuitBreakerEnabledInput.checked =
+          pool.circuit_breaker?.enabled !== false;
+        refs.providerPoolAffinityEnabledInput.checked =
+          pool.stateful_affinity?.enabled !== false;
+        refs.providerPoolAffinityMaxEntriesInput.value = String(
+          pool.stateful_affinity?.max_entries ?? 50000,
+        );
+      }
+
+      function loadProviderPoolDraft(config) {
+        providerPoolDraft = cloneProviderPoolUiValue(config?.provider_pool || {
+          enabled: false,
+          providers: [],
+        });
+        providerPoolRevision = Number.isSafeInteger(config?.config_revision)
+          ? config.config_revision
+          : null;
+        providerPoolDirty = false;
+        providerPoolCredentialStates = new WeakMap();
+        providerPoolPersistedProviderIds = new Set();
+        providerPoolPersistedAccountKeys = new Set();
+        providerPoolPersistedRouteKeys = new Set();
+        for (const provider of providerPoolDraft.providers || []) {
+          providerPoolPersistedProviderIds.add(String(provider.id || ''));
+          for (const account of provider.accounts || []) {
+            providerPoolPersistedAccountKeys.add(
+              providerPoolAccountKey(provider.id, account.id),
+            );
+            providerPoolCredentialStates.set(account, { op: 'keep', value: '' });
+          }
+          for (const route of provider.model_routing?.routes || []) {
+            providerPoolPersistedRouteKeys.add(providerPoolRouteKey(provider.id, route.id));
+          }
+        }
+        refs.providerPoolRevisionValue.textContent =
+          '配置版本 ' + String(providerPoolRevision ?? '-');
+        setProviderPoolMessage('', '');
+        fillProviderPoolRootControls();
+        renderProviderPoolEditors();
+      }
+
+      function syncProviderPoolRootDraft() {
+        if (!providerPoolDraft) return;
+        providerPoolDraft.enabled = refs.providerPoolEnabledInput.checked;
+        providerPoolDraft.max_queued_requests = providerPoolNumericValue(
+          refs.providerPoolMaxQueuedRequestsInput.value,
+        );
+        providerPoolDraft.upstream_fetch_concurrency ||= {};
+        providerPoolDraft.upstream_fetch_concurrency.enabled =
+          refs.providerPoolFetchEnabledInput.checked;
+        providerPoolDraft.upstream_fetch_concurrency.limit = providerPoolNumericValue(
+          refs.providerPoolFetchLimitInput.value,
+        );
+        providerPoolDraft.selection ||= {};
+        providerPoolDraft.selection.mode = refs.providerPoolSelectionModeSelect.value;
+        providerPoolDraft.selection.max_provider_switches_per_round = providerPoolNumericValue(
+          refs.providerPoolMaxSwitchesRoundInput.value,
+        );
+        providerPoolDraft.selection.max_provider_switches_per_request = providerPoolNumericValue(
+          refs.providerPoolMaxSwitchesRequestInput.value,
+        );
+        providerPoolDraft.model_routing ||= {};
+        providerPoolDraft.model_routing.enabled = refs.providerPoolModelRoutingEnabledInput.checked;
+        providerPoolDraft.cooldown ||= {};
+        providerPoolDraft.cooldown.enabled = refs.providerPoolCooldownEnabledInput.checked;
+        providerPoolDraft.circuit_breaker ||= {};
+        providerPoolDraft.circuit_breaker.enabled =
+          refs.providerPoolCircuitBreakerEnabledInput.checked;
+        providerPoolDraft.stateful_affinity ||= {};
+        providerPoolDraft.stateful_affinity.enabled = refs.providerPoolAffinityEnabledInput.checked;
+        providerPoolDraft.stateful_affinity.max_entries = providerPoolNumericValue(
+          refs.providerPoolAffinityMaxEntriesInput.value,
+        );
+        markProviderPoolDirty();
+      }
+
+      function providerPoolEditorContext(target) {
+        const providerEditor = target.closest?.('[data-provider-editor]');
+        const providerIndex = Number(providerEditor?.dataset?.providerIndex);
+        const provider = Number.isSafeInteger(providerIndex)
+          ? providerPoolDraft?.providers?.[providerIndex]
+          : null;
+        const accountEditor = target.closest?.('[data-account-editor]');
+        const accountIndex = Number(accountEditor?.dataset?.accountIndex);
+        const account = provider && Number.isSafeInteger(accountIndex)
+          ? provider.accounts?.[accountIndex]
+          : null;
+        const routeEditor = target.closest?.('[data-route-editor]');
+        const routeIndex = Number(routeEditor?.dataset?.routeIndex);
+        const route = provider && Number.isSafeInteger(routeIndex)
+          ? provider.model_routing?.routes?.[routeIndex]
+          : null;
+        return { providerEditor, providerIndex, provider, accountIndex, account, routeIndex, route };
+      }
+
+      function handleProviderPoolEditorInput(event) {
+        const target = event.target;
+        if (!target || !providerPoolDraft) return;
+        const context = providerPoolEditorContext(target);
+        const providerField = target.getAttribute?.('data-provider-field');
+        const accountField = target.getAttribute?.('data-account-field');
+        const routeField = target.getAttribute?.('data-route-field');
+        if (providerField && context.provider) {
+          if (providerField === 'enabled') {
+            context.provider.enabled = target.checked;
+          } else if (['priority', 'weight', 'max_concurrency'].includes(providerField)) {
+            context.provider[providerField] = providerPoolNumericValue(target.value);
+          } else if (providerField === 'unmapped_policy') {
+            context.provider.model_routing ||= { routes: [] };
+            context.provider.model_routing.unmapped_policy = target.value;
+          } else if (providerField === 'responses_state_not_found_codes') {
+            context.provider.responses_state_not_found_codes = String(target.value || '')
+              .split(',')
+              .map((value) => value.trim())
+              .filter(Boolean);
+          } else {
+            context.provider[providerField] = target.value;
+          }
+          markProviderPoolDirty();
+          return;
+        }
+        if (accountField && context.account) {
+          if (accountField === 'credential_op') {
+            const state = providerPoolCredentialStates.get(context.account) || { value: '' };
+            state.op = target.value;
+            if (state.op !== 'replace') state.value = '';
+            providerPoolCredentialStates.set(context.account, state);
+            const valueInput = context.account
+              ? target.closest('[data-account-editor]')?.querySelector('[data-account-field="credential_value"]')
+              : null;
+            if (valueInput) {
+              valueInput.disabled = state.op !== 'replace';
+              if (state.op !== 'replace') valueInput.value = '';
+            }
+          } else if (accountField === 'credential_value') {
+            const state = providerPoolCredentialStates.get(context.account) || { op: 'replace' };
+            state.value = target.value;
+            providerPoolCredentialStates.set(context.account, state);
+          } else if (accountField === 'enabled') {
+            context.account.enabled = target.checked;
+          } else if (accountField === 'max_concurrency') {
+            context.account.max_concurrency = providerPoolNumericValue(target.value);
+          } else {
+            context.account[accountField] = target.value;
+          }
+          markProviderPoolDirty();
+          return;
+        }
+        if (routeField && context.route) {
+          context.route[routeField] = target.value;
+          markProviderPoolDirty();
+        }
+      }
+
+      function nextProviderPoolId(prefix) {
+        const id = prefix + '-new-' + String(providerPoolNewIdSequence++);
+        return id.toLowerCase();
+      }
+
+      function addProviderPoolProvider() {
+        if (!providerPoolDraft) return;
+        const providerId = nextProviderPoolId('provider');
+        const accountId = nextProviderPoolId('account');
+        const account = {
+          id: accountId,
+          name: 'New Account',
+          enabled: true,
+          max_concurrency: 1,
+          state_scope_id: accountId,
+          credential_configured: false,
+          credential_preview: null,
+        };
+        const provider = {
+          id: providerId,
+          name: 'New Provider',
+          enabled: true,
+          base_url: '',
+          priority: 10,
+          weight: 1,
+          max_concurrency: 1,
+          state_namespace: providerId,
+          cooldown_mode: 'inherit',
+          circuit_breaker_mode: 'inherit',
+          responses_state_not_found_codes: [],
+          model_routing: { unmapped_policy: 'passthrough', routes: [] },
+          accounts: [account],
+        };
+        providerPoolDraft.providers ||= [];
+        providerPoolDraft.providers.push(provider);
+        providerPoolCredentialStates.set(account, { op: 'replace', value: '' });
+        markProviderPoolDirty();
+        renderProviderPoolEditors();
+      }
+
+      function handleProviderPoolEditorAction(event) {
+        const trigger = event.target?.closest?.('[data-action]');
+        if (!trigger || !refs.providerPoolProviders.contains(trigger) || !providerPoolDraft) return;
+        const action = trigger.getAttribute('data-action');
+        const context = providerPoolEditorContext(trigger);
+        if (!context.provider || !Number.isSafeInteger(context.providerIndex)) return;
+        if (action === 'remove-provider') {
+          providerPoolDraft.providers.splice(context.providerIndex, 1);
+        } else if (action === 'add-account') {
+          const accountId = nextProviderPoolId('account');
+          const account = {
+            id: accountId,
+            name: 'New Account',
+            enabled: true,
+            max_concurrency: 1,
+            state_scope_id: accountId,
+            credential_configured: false,
+            credential_preview: null,
+          };
+          context.provider.accounts ||= [];
+          context.provider.accounts.push(account);
+          providerPoolCredentialStates.set(account, { op: 'replace', value: '' });
+        } else if (action === 'remove-account' && Number.isSafeInteger(context.accountIndex)) {
+          context.provider.accounts.splice(context.accountIndex, 1);
+        } else if (action === 'add-route') {
+          context.provider.model_routing ||= { unmapped_policy: 'passthrough', routes: [] };
+          context.provider.model_routing.routes ||= [];
+          context.provider.model_routing.routes.push({
+            id: nextProviderPoolId('route'),
+            requested_model: '',
+            routed_model: '',
+          });
+        } else if (action === 'remove-route' && Number.isSafeInteger(context.routeIndex)) {
+          context.provider.model_routing.routes.splice(context.routeIndex, 1);
+        } else {
+          return;
+        }
+        markProviderPoolDirty();
+        renderProviderPoolEditors();
+      }
+
+      function buildProviderPoolCredentialOperations() {
+        const operations = [];
+        for (const provider of providerPoolDraft?.providers || []) {
+          for (const account of provider.accounts || []) {
+            const persisted = providerPoolPersistedAccountKeys.has(
+              providerPoolAccountKey(provider.id, account.id),
+            );
+            const state = providerPoolCredentialStates.get(account) || {
+              op: persisted ? 'keep' : 'replace',
+              value: '',
+            };
+            const operation = {
+              provider_id: provider.id,
+              account_id: account.id,
+              op: state.op,
+            };
+            if (state.op === 'replace') {
+              if (!String(state.value || '').trim()) {
+                throw new Error('账号 ' + String(account.id || '-') + ' 的替换密钥不能为空');
+              }
+              operation.value = state.value;
+            }
+            operations.push(operation);
+          }
+        }
+        return operations;
+      }
+
+      async function saveProviderPool() {
+        if (!providerPoolDraft || !Number.isSafeInteger(providerPoolRevision)) {
+          setProviderPoolMessage('尚未取得可保存的服务端配置版本。', 'error');
+          return;
+        }
+        refs.providerPoolSaveButton.disabled = true;
+        refs.providerPoolRefreshButton.disabled = true;
+        setProviderPoolMessage('正在保存供应商池...', '');
+        try {
+          syncProviderPoolRootDraft();
+          const response = await fetch(ui.configPath, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              expected_revision: providerPoolRevision,
+              provider_pool: cloneProviderPoolUiValue(providerPoolDraft),
+              credential_ops: buildProviderPoolCredentialOperations(),
+            }),
+          });
+          const payload = await response.json();
+          if (!response.ok) {
+            throw new Error(payload?.error?.message || '保存供应商池失败');
+          }
+          fillStatus(payload, { preferFormEnabled: false });
+          fillForm(payload.config || {}, { forceProviderPool: true });
+          hasLoadedForm = true;
+          await loadLogs(false);
+          setProviderPoolMessage('供应商池已保存并热更新。', 'success');
+        } catch (error) {
+          setProviderPoolMessage(error?.message || String(error), 'error');
+        } finally {
+          refs.providerPoolSaveButton.disabled = false;
+          refs.providerPoolRefreshButton.disabled = false;
+        }
+      }
+
+      function createProviderPoolRuntimeItem(titleText, detailText) {
+        const item = document.createElement('div');
+        item.className = 'provider-pool-runtime-item';
+        const title = document.createElement('strong');
+        title.textContent = titleText;
+        const detail = document.createElement('span');
+        detail.textContent = detailText;
+        item.append(title, detail);
+        return item;
+      }
+
+      function renderProviderPoolRuntime(runtime, affinity) {
+        refs.providerPoolRuntimeSummary.replaceChildren();
+        refs.providerPoolRuntimeSummary.append(
+          createProviderPoolRuntimeItem(
+            '全局 Fetch',
+            String(runtime?.global?.inflight ?? 0) + ' / ' +
+              (runtime?.global?.enabled ? String(runtime?.global?.limit ?? '-') : '不限'),
+          ),
+          createProviderPoolRuntimeItem(
+            '等待调度',
+            String(runtime?.dispatchWaiting ?? 0),
+          ),
+          createProviderPoolRuntimeItem(
+            'Affinity',
+            String(affinity?.size ?? 0) + ' / ' + String(affinity?.maxEntries ?? '-'),
+          ),
+        );
+        for (const provider of runtime?.providers || []) {
+          refs.providerPoolRuntimeSummary.appendChild(
+            createProviderPoolRuntimeItem(
+              '供应商 ' + String(provider.providerId || '-'),
+              String(provider.inflight ?? 0) + ' / ' + String(provider.maxConcurrency ?? '-') +
+                ' · ' + (provider.available ? '可调度' : String(provider.availabilityReason || '不可调度')),
+            ),
+          );
+          for (const account of provider.accounts || []) {
+            refs.providerPoolRuntimeSummary.appendChild(
+              createProviderPoolRuntimeItem(
+                '账号 ' + String(provider.providerId || '-') + '/' + String(account.accountId || '-'),
+                String(account.inflight ?? 0) + ' / ' + String(account.maxConcurrency ?? '-') +
+                  ' · ' + (account.available ? '可调度' : String(account.availabilityReason || '不可调度')),
+              ),
+            );
+          }
+        }
+        for (const draining of runtime?.draining || []) {
+          refs.providerPoolRuntimeSummary.appendChild(
+            createProviderPoolRuntimeItem(
+              'DRAINING ' + String(draining.kind || '-'),
+              String(draining.providerId || '-') + '/' + String(draining.accountId || '-') +
+                ' · inflight ' + String(draining.inflight ?? 0),
+            ),
+          );
+        }
+      }
+
+      function renderProviderPoolHealth(health) {
+        refs.providerPoolHealthList.replaceChildren();
+        const entries = [
+          ...(health?.cooldowns || []).map((entry) => ({ feature: 'cooldown', entry })),
+          ...(health?.breakers || []).map((entry) => ({ feature: 'circuit_breaker', entry })),
+        ];
+        for (const { feature, entry } of entries) {
+          const row = document.createElement('div');
+          row.className = 'provider-pool-health-entry';
+          row.setAttribute('data-health-entry', '');
+          row.setAttribute('data-health-feature', feature);
+          row.setAttribute('data-provider-id', String(entry?.scope?.provider_id || ''));
+          row.setAttribute('data-account-id', String(entry?.scope?.account_id || ''));
+          row.setAttribute('data-route-id', String(entry?.scope?.route_id || ''));
+          row.setAttribute('data-scope-kind', String(entry?.scope?.kind || 'provider'));
+          const summary = document.createElement('div');
+          const title = document.createElement('strong');
+          title.textContent =
+            (feature === 'cooldown' ? '冷却' : '熔断') + ' · ' +
+            String(entry?.scope?.provider_id || '-') +
+            (entry?.scope?.account_id ? '/' + String(entry.scope.account_id) : '') +
+            (entry?.scope?.route_id ? '/' + String(entry.scope.route_id) : '');
+          const detail = document.createElement('span');
+          detail.textContent =
+            String(entry?.state || '-') + ' · 剩余 ' + String(entry?.remaining_ms ?? 0) +
+            ' ms · 恢复系数 ' + String(entry?.recovery_factor_bps ?? 10000) +
+            ' · Half-open ' + (entry?.half_open_occupied ? '占用' : '空闲');
+          summary.append(title, detail);
+          const release = document.createElement('button');
+          release.type = 'button';
+          release.className = 'secondary';
+          release.setAttribute('data-health-release', '');
+          release.textContent = '立即解除';
+          row.append(summary, release);
+          refs.providerPoolHealthList.appendChild(row);
+        }
+        if (!entries.length) {
+          const empty = document.createElement('p');
+          empty.className = 'provider-pool-empty';
+          empty.textContent = '当前没有活动冷却或熔断';
+          refs.providerPoolHealthList.appendChild(empty);
+        }
+      }
+
+      async function releaseProviderPoolHealth(trigger) {
+        const row = trigger.closest('[data-health-entry]');
+        if (!row) return;
+        trigger.disabled = true;
+        setProviderPoolMessage('正在解除健康限制...', '');
+        try {
+          const response = await fetch(ui.providerPoolHealthReleasePath, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              feature: row.getAttribute('data-health-feature'),
+              scope: {
+                kind: row.getAttribute('data-scope-kind'),
+                provider_id: row.getAttribute('data-provider-id') || null,
+                account_id: row.getAttribute('data-account-id') || null,
+                route_id: row.getAttribute('data-route-id') || null,
+              },
+            }),
+          });
+          const payload = await response.json();
+          if (!response.ok) {
+            throw new Error(payload?.error?.message || '解除健康限制失败');
+          }
+          renderProviderPoolHealth(payload.provider_pool_health || {});
+          setProviderPoolMessage('已进入精确 scope 的 half-open。', 'success');
+        } catch (error) {
+          setProviderPoolMessage(error?.message || String(error), 'error');
+        } finally {
+          trigger.disabled = false;
+        }
+      }
+
+      // 管理页轮询不能无限等待单个请求，否则一个失联 API 会阻塞后续刷新。
+      async function fetchWithTimeout(resource, options = {}, timeoutMs = 8000) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await fetch(resource, { ...options, signal: controller.signal });
+        } finally {
+          window.clearTimeout(timer);
+        }
       }
 
       function formatTimestamp(value) {
@@ -10958,6 +15008,17 @@ function buildManagementHtml() {
         refs.totalTimeoutMsInput.disabled = disabled;
       }
 
+      function syncConcurrencyLimitControlsFromForm() {
+        const enabled = refs.maxConcurrentRequestsEnabledInput.checked;
+        const limit = Number.parseInt(refs.maxConcurrentRequestsInput.value, 10);
+        const limitText = Number.isSafeInteger(limit) && limit >= 1 && limit <= 64
+          ? String(limit)
+          : '未填写';
+        refs.maxConcurrentRequestsHint.textContent = enabled
+          ? '当前生效：最多同时执行 ' + limitText + ' 个外层请求，超出的请求按 FIFO 排队。'
+          : '当前关闭：请求不限并发；该数值会保留，重新开启后继续作为上限。';
+      }
+
       function getErrorRetryControlRows() {
         return [
           ['Capacity', refs.capacityRetryEnabledInput, refs.capacityRetryMaxRetriesInput, refs.capacityRetryIntervalMsInput],
@@ -10981,12 +15042,12 @@ function buildManagementHtml() {
         const safeAttempts = Number.isFinite(attempts) && attempts >= 0 ? attempts : 0;
         const statusCode = Number.parseInt(refs.statusCodeInput.value, 10) || 502;
         if (refs.streamActionContinuationRecoveryInput.checked) {
-          return 'Responses 流式先续写恢复；最大内部尝试 ' + safeAttempts + ' 次，失败或仍命中返回 ' + statusCode;
+          return 'Responses 流式先续写恢复；最多追加尝试 ' + safeAttempts + ' 次，失败或仍命中返回 ' + statusCode;
         }
         if (refs.streamActionDisconnectInput.checked) {
-          return '兼容旧行为：已透传时断开连接；未透传时最大内部尝试 ' + safeAttempts + ' 次，仍命中返回 ' + statusCode;
+          return '兼容旧行为：已透传时断开连接；未透传时最多追加尝试 ' + safeAttempts + ' 次，仍命中返回 ' + statusCode;
         }
-        return '网关内重试；最大内部尝试 ' + safeAttempts + ' 次，仍命中返回 ' + statusCode;
+        return '网关内重试；最多追加尝试 ' + safeAttempts + ' 次，仍命中返回 ' + statusCode;
       }
 
       function syncPolicySummaryFromForm() {
@@ -11016,6 +15077,121 @@ function buildManagementHtml() {
           return 'disconnect';
         }
         return 'strict_502';
+      }
+
+      function formatObservabilityUnitValue(value, unitBytes) {
+        const numericValue = Number(value);
+        if (!Number.isFinite(numericValue) || numericValue <= 0) {
+          return '';
+        }
+        return String(numericValue / unitBytes);
+      }
+
+      function readObservabilityInteger(input, label) {
+        const value = Number(input?.value);
+        if (!Number.isSafeInteger(value) || value <= 0) {
+          throw new Error(label + '必须是大于 0 的整数。');
+        }
+        return value;
+      }
+
+      function readObservabilityBytes(input, unitBytes, label) {
+        const value = Number(input?.value);
+        const bytes = Math.round(value * unitBytes);
+        if (!Number.isFinite(value) || value <= 0 || !Number.isSafeInteger(bytes)) {
+          throw new Error(label + '必须是大于 0 的有效数值。');
+        }
+        return bytes;
+      }
+
+      function readObservabilityMilliseconds(input, label) {
+        return readObservabilityBytes(input, 1000, label);
+      }
+
+      function syncObservabilityModeFromForm() {
+        const auditEnabled = refs.observabilityPersistenceModeSelect.value === 'audit';
+        document.querySelectorAll('[data-observability-audit-control]').forEach((control) => {
+          control.disabled = !auditEnabled;
+        });
+        refs.observabilityModeHint.textContent = auditEnabled
+          ? '达到条数、大小或最长等待时间后，analytics 与拦截错误会批量写入硬盘。'
+          : 'analytics 与拦截错误只保留在内存，重启后清空；gateway.log 仍按下面设置批量写入。';
+      }
+
+      function collectObservabilityPayloadFromForm() {
+        const persistenceMode = refs.observabilityPersistenceModeSelect.value;
+        if (persistenceMode !== 'lightweight' && persistenceMode !== 'audit') {
+          throw new Error('观测存储方式无效。');
+        }
+        return {
+          persistence_mode: persistenceMode,
+          analytics: {
+            flush_sample_threshold: readObservabilityInteger(
+              refs.analyticsFlushSampleThresholdInput,
+              'analytics 攒够样本数',
+            ),
+            flush_byte_threshold: readObservabilityBytes(
+              refs.analyticsFlushMegabytesInput,
+              1024 * 1024,
+              'analytics 攒够大小',
+            ),
+            flush_max_delay_ms: readObservabilityMilliseconds(
+              refs.analyticsFlushSecondsInput,
+              'analytics 最长等待',
+            ),
+            memory_limit_bytes: readObservabilityBytes(
+              refs.analyticsMemoryMegabytesInput,
+              1024 * 1024,
+              'analytics 内存上限',
+            ),
+          },
+          intercept_errors: {
+            flush_record_threshold: readObservabilityInteger(
+              refs.interceptErrorsFlushRecordThresholdInput,
+              '拦截错误攒够记录数',
+            ),
+            flush_byte_threshold: readObservabilityBytes(
+              refs.interceptErrorsFlushMegabytesInput,
+              1024 * 1024,
+              '拦截错误攒够大小',
+            ),
+            flush_max_delay_ms: readObservabilityMilliseconds(
+              refs.interceptErrorsFlushSecondsInput,
+              '拦截错误最长等待',
+            ),
+            memory_limit_bytes: readObservabilityBytes(
+              refs.interceptErrorsMemoryMegabytesInput,
+              1024 * 1024,
+              '拦截错误内存上限',
+            ),
+          },
+          logs: {
+            max_file_bytes: readObservabilityBytes(
+              refs.logMaxFileMegabytesInput,
+              1024 * 1024,
+              '日志单文件上限',
+            ),
+            retention_max_bytes: readObservabilityBytes(
+              refs.logRetentionMegabytesInput,
+              1024 * 1024,
+              '日志总保留上限',
+            ),
+            queue_max_bytes: readObservabilityBytes(
+              refs.logQueueMegabytesInput,
+              1024 * 1024,
+              '日志慢盘待写上限',
+            ),
+            flush_byte_threshold: readObservabilityBytes(
+              refs.logFlushKilobytesInput,
+              1024,
+              '日志攒够大小',
+            ),
+            flush_max_delay_ms: readObservabilityMilliseconds(
+              refs.logFlushSecondsInput,
+              '日志最长等待',
+            ),
+          },
+        };
       }
 
       function collectInterceptPayloadFromForm() {
@@ -11093,7 +15269,7 @@ function buildManagementHtml() {
           throw new Error(payload?.error?.message || '保存主动探针配置失败');
         }
         fillStatus(payload, { preferFormEnabled: false });
-        fillForm(payload.config || {});
+        fillForm(payload.config || {}, { forceProviderPool: false });
         hasLoadedForm = true;
         await loadLogs(false);
         return payload;
@@ -11109,6 +15285,11 @@ function buildManagementHtml() {
         fillMetrics(payload.metrics || {});
         fillModelInsights(payload.model_insights || {});
         fillActiveProbe(payload.active_probe || {}, options);
+        renderProviderPoolRuntime(
+          payload.provider_pool_runtime || {},
+          payload.provider_pool_affinity || {},
+        );
+        renderProviderPoolHealth(payload.provider_pool_health || {});
       }
 
       function fillMetrics(metrics) {
@@ -11121,14 +15302,17 @@ function buildManagementHtml() {
         refs.proxyRequestCountValue.textContent = String(totalProxyRequestCount);
         refs.inspectedCountValue.textContent = String(inspectedResponseCount);
         refs.matchedCountValue.textContent = String(metrics.matched_response_count ?? 0);
-        refs.blockedCountValue.textContent = String(metrics.blocked_response_count ?? 0);
+        const reasoningBlockedResponseCount = Number(metrics.reasoning_blocked_response_count ?? 0);
+        refs.blockedCountValue.textContent = String(reasoningBlockedResponseCount);
         refs.blockedRatioValue.textContent = formatPercent(
-          inspectedResponseCount === 0 ? 0 : Number(metrics.blocked_response_count ?? 0) / inspectedResponseCount,
+          inspectedResponseCount === 0 ? 0 : reasoningBlockedResponseCount / inspectedResponseCount,
         );
         refs.matchedStreamingCountValue.textContent = String(metrics.matched_streaming_count ?? 0);
         refs.matchedNonStreamingCountValue.textContent = String(metrics.matched_non_streaming_count ?? 0);
-        refs.blockedStreamingCountValue.textContent = String(metrics.blocked_streaming_count ?? 0);
-        refs.blockedNonStreamingCountValue.textContent = String(metrics.blocked_non_streaming_count ?? 0);
+        refs.blockedStreamingCountValue.textContent = String(metrics.reasoning_blocked_streaming_count ?? 0);
+        refs.blockedNonStreamingCountValue.textContent = String(metrics.reasoning_blocked_non_streaming_count ?? 0);
+        refs.retryBlockedStreamingCountValue.textContent = String(metrics.error_retry_blocked_streaming_count ?? 0);
+        refs.retryBlockedNonStreamingCountValue.textContent = String(metrics.error_retry_blocked_non_streaming_count ?? 0);
         refs.continuationRecoveryCountValue.textContent = String(metrics.continuation_recovery_count ?? 0);
         refs.continuationRecoverySuccessRatioValue.textContent = formatPercent(
           Number(metrics.continuation_recovery_success_ratio ?? 0),
@@ -11164,7 +15348,7 @@ function buildManagementHtml() {
         refs.statsFootnote.textContent = footnoteParts.join(' ');
       }
 
-      function fillForm(config) {
+      function fillForm(config, options = {}) {
         refs.reasoningInput.value = Array.isArray(config?.reasoning_equals) ? config.reasoning_equals.join(', ') : '';
         refs.reasoningMatchModeSelect.value = config?.reasoning_match_mode === 'formula_518n_minus_2'
           ? 'formula_518n_minus_2'
@@ -11187,34 +15371,38 @@ function buildManagementHtml() {
         refs.interceptNonStreamingInput.checked = config?.intercept_non_streaming !== false;
         syncInterceptModeValueFromForm();
         refs.endpointsInput.value = Array.isArray(config?.endpoints) ? config.endpoints.join('\\n') : '';
+        refs.maxConcurrentRequestsEnabledInput.checked =
+          config?.max_concurrent_requests_enabled !== false;
+        refs.maxConcurrentRequestsInput.value = String(config?.max_concurrent_requests ?? 15);
+        syncConcurrencyLimitControlsFromForm();
         refs.statusCodeInput.value = config?.non_stream_status_code ?? 502;
         refs.guardRetryAttemptsInput.value = String(config?.guard_retry_attempts ?? 5);
         refs.capacityErrorActionSelect.value = config?.capacity_error_action || 'retry_then_pass_through';
-        refs.http429ActionSelect.value = config?.http_429_action || 'pass_through';
+        refs.http429ActionSelect.value = config?.http_429_action || 'retry_then_pass_through';
         const capacityRetry = config?.capacity_retry || {};
         refs.capacityRetryEnabledInput.checked = capacityRetry.enabled !== false;
-        refs.capacityRetryMaxRetriesInput.value = String(capacityRetry.max_retries ?? 5);
-        refs.capacityRetryIntervalMsInput.value = String(capacityRetry.interval_ms ?? 1000);
+        refs.capacityRetryMaxRetriesInput.value = String(capacityRetry.max_retries ?? 36000);
+        refs.capacityRetryIntervalMsInput.value = String(capacityRetry.interval_ms ?? 30000);
         const http429Retry = config?.http_429_retry || {};
-        refs.http429RetryEnabledInput.checked = Boolean(http429Retry.enabled);
-        refs.http429RetryMaxRetriesInput.value = String(http429Retry.max_retries ?? 3);
-        refs.http429RetryIntervalMsInput.value = String(http429Retry.interval_ms ?? 1000);
+        refs.http429RetryEnabledInput.checked = http429Retry.enabled !== false;
+        refs.http429RetryMaxRetriesInput.value = String(http429Retry.max_retries ?? 36000);
+        refs.http429RetryIntervalMsInput.value = String(http429Retry.interval_ms ?? 30000);
         const upstreamUnavailableRetry = config?.upstream_unavailable_retry || {};
-        refs.upstreamUnavailableRetryEnabledInput.checked = Boolean(upstreamUnavailableRetry.enabled);
-        refs.upstreamUnavailableRetryMaxRetriesInput.value = String(upstreamUnavailableRetry.max_retries ?? 3);
-        refs.upstreamUnavailableRetryIntervalMsInput.value = String(upstreamUnavailableRetry.interval_ms ?? 1000);
+        refs.upstreamUnavailableRetryEnabledInput.checked = upstreamUnavailableRetry.enabled !== false;
+        refs.upstreamUnavailableRetryMaxRetriesInput.value = String(upstreamUnavailableRetry.max_retries ?? 36000);
+        refs.upstreamUnavailableRetryIntervalMsInput.value = String(upstreamUnavailableRetry.interval_ms ?? 30000);
         const http4xxRetry = config?.http_4xx_retry || {};
-        refs.http4xxRetryEnabledInput.checked = Boolean(http4xxRetry.enabled);
-        refs.http4xxRetryMaxRetriesInput.value = String(http4xxRetry.max_retries ?? 3);
-        refs.http4xxRetryIntervalMsInput.value = String(http4xxRetry.interval_ms ?? 1000);
+        refs.http4xxRetryEnabledInput.checked = http4xxRetry.enabled !== false;
+        refs.http4xxRetryMaxRetriesInput.value = String(http4xxRetry.max_retries ?? 36000);
+        refs.http4xxRetryIntervalMsInput.value = String(http4xxRetry.interval_ms ?? 30000);
         const http5xxRetry = config?.http_5xx_retry || {};
-        refs.http5xxRetryEnabledInput.checked = Boolean(http5xxRetry.enabled);
-        refs.http5xxRetryMaxRetriesInput.value = String(http5xxRetry.max_retries ?? 3);
-        refs.http5xxRetryIntervalMsInput.value = String(http5xxRetry.interval_ms ?? 1000);
+        refs.http5xxRetryEnabledInput.checked = http5xxRetry.enabled !== false;
+        refs.http5xxRetryMaxRetriesInput.value = String(http5xxRetry.max_retries ?? 36000);
+        refs.http5xxRetryIntervalMsInput.value = String(http5xxRetry.interval_ms ?? 30000);
         const errorMessageRetry = config?.error_message_retry || {};
-        refs.errorMessageRetryEnabledInput.checked = Boolean(errorMessageRetry.enabled);
-        refs.errorMessageRetryMaxRetriesInput.value = String(errorMessageRetry.max_retries ?? 3);
-        refs.errorMessageRetryIntervalMsInput.value = String(errorMessageRetry.interval_ms ?? 1000);
+        refs.errorMessageRetryEnabledInput.checked = errorMessageRetry.enabled !== false;
+        refs.errorMessageRetryMaxRetriesInput.value = String(errorMessageRetry.max_retries ?? 10);
+        refs.errorMessageRetryIntervalMsInput.value = String(errorMessageRetry.interval_ms ?? 30000);
         syncErrorRetryControlsFromForm();
         const latencyGuard = config?.latency_guard || {};
         refs.latencyGuardEnabledInput.checked = Boolean(latencyGuard.enabled);
@@ -11226,6 +15414,64 @@ function buildManagementHtml() {
         syncLatencyGuardControlsFromForm();
         syncInterceptRuleModeFromForm();
         refs.logMatchInput.checked = Boolean(config?.log_match);
+        const observability = config?.observability || {};
+        const analyticsObservability = observability.analytics || {};
+        const interceptErrorsObservability = observability.intercept_errors || {};
+        const logsObservability = observability.logs || {};
+        refs.observabilityPersistenceModeSelect.value = observability.persistence_mode === 'audit'
+          ? 'audit'
+          : 'lightweight';
+        refs.analyticsFlushSampleThresholdInput.value = String(
+          analyticsObservability.flush_sample_threshold ?? 100,
+        );
+        refs.analyticsFlushMegabytesInput.value = formatObservabilityUnitValue(
+          analyticsObservability.flush_byte_threshold ?? 32 * 1024 * 1024,
+          1024 * 1024,
+        );
+        refs.analyticsFlushSecondsInput.value = formatObservabilityUnitValue(
+          analyticsObservability.flush_max_delay_ms ?? 10 * 1000,
+          1000,
+        );
+        refs.analyticsMemoryMegabytesInput.value = formatObservabilityUnitValue(
+          analyticsObservability.memory_limit_bytes ?? 64 * 1024 * 1024,
+          1024 * 1024,
+        );
+        refs.interceptErrorsFlushRecordThresholdInput.value = String(
+          interceptErrorsObservability.flush_record_threshold ?? 20,
+        );
+        refs.interceptErrorsFlushMegabytesInput.value = formatObservabilityUnitValue(
+          interceptErrorsObservability.flush_byte_threshold ?? 1024 * 1024,
+          1024 * 1024,
+        );
+        refs.interceptErrorsFlushSecondsInput.value = formatObservabilityUnitValue(
+          interceptErrorsObservability.flush_max_delay_ms ?? 2 * 1000,
+          1000,
+        );
+        refs.interceptErrorsMemoryMegabytesInput.value = formatObservabilityUnitValue(
+          interceptErrorsObservability.memory_limit_bytes ?? 16 * 1024 * 1024,
+          1024 * 1024,
+        );
+        refs.logFlushKilobytesInput.value = formatObservabilityUnitValue(
+          logsObservability.flush_byte_threshold ?? 64 * 1024,
+          1024,
+        );
+        refs.logFlushSecondsInput.value = formatObservabilityUnitValue(
+          logsObservability.flush_max_delay_ms ?? 500,
+          1000,
+        );
+        refs.logMaxFileMegabytesInput.value = formatObservabilityUnitValue(
+          logsObservability.max_file_bytes ?? 50 * 1024 * 1024,
+          1024 * 1024,
+        );
+        refs.logRetentionMegabytesInput.value = formatObservabilityUnitValue(
+          logsObservability.retention_max_bytes ?? 200 * 1024 * 1024,
+          1024 * 1024,
+        );
+        refs.logQueueMegabytesInput.value = formatObservabilityUnitValue(
+          logsObservability.queue_max_bytes ?? 4 * 1024 * 1024,
+          1024 * 1024,
+        );
+        syncObservabilityModeFromForm();
         const activeProbe = config?.active_probe || {};
         const targetFamilies = Array.isArray(activeProbe?.target_families) ? activeProbe.target_families : [];
         refs.probeTargetFamily54Input.checked = targetFamilies.includes('gpt-5.4');
@@ -11239,6 +15485,9 @@ function buildManagementHtml() {
           Math.max(1, Math.round(intervalMs / 60000) || 15),
         );
         syncProbeEnabledValueFromForm();
+        if (options.forceProviderPool) {
+          loadProviderPoolDraft(config);
+        }
       }
 
       function renderEvidenceLogs(evidenceLogs, sampleKey, isOpen) {
@@ -11935,8 +16184,17 @@ function buildManagementHtml() {
       }
 
       function getRequestLinkStatusLabel(value) {
+        if (value === 'admission_queued' || value === 'queued') {
+          return '等待请求名额';
+        }
         if (value === 'preparing') {
           return '准备请求';
+        }
+        if (value === 'dispatch_waiting') {
+          return '等待供应商调度';
+        }
+        if (value === 'retry_waiting') {
+          return '等待重试';
         }
         if (value === 'running') {
           return '运行中';
@@ -11953,6 +16211,9 @@ function buildManagementHtml() {
       // 成功以最终客户端 HTTP 为准；未知状态保守归入失败，避免异常记录丢失。
       function getRequestLinkGroup(entry) {
         const status = entry?.status;
+        if (status === 'queued') {
+          return 'queued';
+        }
         if (status === 'preparing' || status === 'running') {
           return 'active';
         }
@@ -12052,10 +16313,13 @@ function buildManagementHtml() {
         if (value === 'failed') {
           return 'danger';
         }
-        if (value === 'preparing') {
+        if (value === 'preparing' || value === 'retry_waiting') {
           return 'warning';
         }
-        return value === 'running' ? 'info' : 'neutral';
+        if (value === 'queued' || value === 'admission_queued') {
+          return 'warning';
+        }
+        return value === 'running' || value === 'dispatch_waiting' ? 'info' : 'neutral';
       }
 
       function getRequestLinkInterceptTone(value) {
@@ -12368,8 +16632,9 @@ function buildManagementHtml() {
         statusCell.className = 'request-link-status-cell';
         const status = document.createElement('span');
         status.className = 'request-link-status';
-        status.dataset.state = String(entry?.status || 'unknown');
-        status.textContent = getRequestLinkStatusLabel(entry?.status);
+        const requestPhase = entry?.phase || entry?.status;
+        status.dataset.state = String(requestPhase || 'unknown');
+        status.textContent = getRequestLinkStatusLabel(requestPhase);
         statusCell.appendChild(status);
 
         const requestMain = document.createElement('div');
@@ -12450,6 +16715,140 @@ function buildManagementHtml() {
         return item;
       }
 
+      function formatRequestLinkQueueWait(value) {
+        const waitMs = Number(value);
+        if (!Number.isFinite(waitMs) || waitMs < 0) {
+          return '-';
+        }
+        return waitMs < 1000
+          ? String(Math.round(waitMs)) + ' 毫秒'
+          : (waitMs / 1000).toFixed(waitMs < 10000 ? 1 : 0) + ' 秒';
+      }
+
+      function createQueuedRequestLinkCell(label, value, className) {
+        const cell = document.createElement('div');
+        cell.className = 'queued-request-link-cell' + (className ? ' ' + className : '');
+        const caption = document.createElement('span');
+        caption.className = 'queued-request-link-label';
+        caption.textContent = label;
+        const content = document.createElement('strong');
+        content.textContent = value === null || value === undefined || value === ''
+          ? '-'
+          : String(value);
+        cell.append(caption, content);
+        return cell;
+      }
+
+      // 排队行不用通用请求详情行，避免展示尚未读取的模型、Token 和 attempt 伪值。
+      function createQueuedRequestLinkItem(entry) {
+        const item = document.createElement('li');
+        item.className = 'queued-request-link-item';
+        const row = document.createElement('div');
+        row.className = 'queued-request-link-row';
+
+        const requestCell = document.createElement('div');
+        requestCell.className = 'queued-request-link-request';
+        const requestLabel = document.createElement('span');
+        requestLabel.className = 'queued-request-link-label';
+        requestLabel.textContent = '请求';
+        const requestHead = document.createElement('div');
+        requestHead.className = 'queued-request-link-request-head';
+        const method = document.createElement('span');
+        method.className = 'request-link-method';
+        method.textContent = String(entry?.method || '-');
+        const queuedTime = document.createElement('time');
+        queuedTime.className = 'request-link-time';
+        queuedTime.dateTime = typeof entry?.queued_at === 'string' ? entry.queued_at : '';
+        queuedTime.title = entry?.queued_at ? formatTimestamp(entry.queued_at) : '-';
+        queuedTime.textContent = formatRequestLinkTime(entry?.queued_at || entry?.at);
+        const url = document.createElement('code');
+        url.className = 'queued-request-link-url';
+        url.textContent = String(entry?.url || '-');
+        url.title = String(entry?.url || '-');
+        requestHead.append(method, queuedTime);
+        requestCell.append(requestLabel, requestHead, url);
+
+        const statusCell = document.createElement('div');
+        statusCell.className = 'queued-request-link-cell';
+        const statusLabel = document.createElement('span');
+        statusLabel.className = 'queued-request-link-label';
+        statusLabel.textContent = '状态';
+        const status = document.createElement('span');
+        status.className = 'request-link-status';
+        status.dataset.state = String(entry?.status || 'queued');
+        status.textContent = getRequestLinkStatusLabel(entry?.status || 'queued');
+        statusCell.append(statusLabel, status);
+
+        const queuePosition = Number.isInteger(entry?.queue_position) && entry.queue_position > 0
+          ? '第 ' + String(entry.queue_position) + ' 位'
+          : '-';
+        row.append(
+          requestCell,
+          statusCell,
+          createQueuedRequestLinkCell('位置', queuePosition),
+          createQueuedRequestLinkCell('已等待', formatRequestLinkQueueWait(entry?.queue_wait_ms)),
+          createQueuedRequestLinkCell('进入队列时间', formatTimestamp(entry?.queued_at)),
+        );
+        item.appendChild(row);
+        return item;
+      }
+
+      function renderQueuedRequestLinks(payload) {
+        if (
+          !refs.requestLinksQueuedList ||
+          !refs.requestLinksQueuedCount ||
+          !refs.requestLinksQueuePageMeta ||
+          !refs.requestLinksQueuePreviousButton ||
+          !refs.requestLinksQueueNextButton
+        ) {
+          return;
+        }
+        const entries = Array.isArray(payload?.queued_entries) ? payload.queued_entries : [];
+        const queuedCount = Number.isInteger(payload?.queued_count)
+          ? Math.max(0, payload.queued_count)
+          : entries.length;
+        const queueOffset = Number.isInteger(payload?.queue_offset) && payload.queue_offset >= 0
+          ? payload.queue_offset
+          : requestLinksQueueOffset;
+        const queueLimit = Number.isInteger(payload?.queue_limit) && payload.queue_limit >= 1
+          ? Math.min(100, payload.queue_limit)
+          : requestLinksQueuePageSize;
+        const omittedBefore = Number.isInteger(payload?.queue_omitted_before)
+          ? Math.max(0, payload.queue_omitted_before)
+          : Math.min(queueOffset, queuedCount);
+        const omittedAfter = Number.isInteger(payload?.queue_omitted_after)
+          ? Math.max(0, payload.queue_omitted_after)
+          : Math.max(0, queuedCount - omittedBefore - entries.length);
+        requestLinksQueueOffset = queueOffset;
+        requestLinksQueueLimit = queueLimit;
+        refs.requestLinksQueuedCount.textContent = String(queuedCount);
+        refs.requestLinksQueuedList.textContent = '';
+        if (entries.length === 0) {
+          const emptyItem = document.createElement('li');
+          emptyItem.className = 'request-link-empty';
+          emptyItem.textContent = queuedCount === 0
+            ? '当前没有排队请求。'
+            : '当前页没有排队请求。';
+          refs.requestLinksQueuedList.appendChild(emptyItem);
+        } else {
+          for (const entry of entries) {
+            refs.requestLinksQueuedList.appendChild(createQueuedRequestLinkItem(entry));
+          }
+        }
+        if (queuedCount === 0) {
+          refs.requestLinksQueuePageMeta.textContent = '当前没有排队请求。';
+        } else if (entries.length === 0) {
+          refs.requestLinksQueuePageMeta.textContent =
+            '当前页没有条目，共 ' + String(queuedCount) + ' 条排队请求。';
+        } else {
+          refs.requestLinksQueuePageMeta.textContent =
+            '第 ' + String(queueOffset + 1) + '-' + String(queueOffset + entries.length) +
+            ' 条，共 ' + String(queuedCount) + ' 条。';
+        }
+        refs.requestLinksQueuePreviousButton.disabled = omittedBefore === 0;
+        refs.requestLinksQueueNextButton.disabled = omittedAfter === 0;
+      }
+
       function renderRequestLinks(payload) {
         if (
           !refs.requestLinksMeta ||
@@ -12485,17 +16884,30 @@ function buildManagementHtml() {
         };
 
         for (const entry of entries) {
-          requestLinkGroups[getRequestLinkGroup(entry)].entries.push(entry);
+          const groupKey = getRequestLinkGroup(entry);
+          if (groupKey !== 'queued') {
+            requestLinkGroups[groupKey].entries.push(entry);
+          }
         }
 
+        const activeCount = Number.isInteger(payload?.active_count)
+          ? Math.max(0, payload.active_count)
+          : requestLinkGroups.active.entries.length;
         if (refs.requestLinksActiveProxyCount) {
-          refs.requestLinksActiveProxyCount.textContent = String(requestLinkGroups.active.entries.length);
+          const limitEnabled = payload?.concurrency_limit_enabled === true;
+          const concurrencyLimit = Number.isInteger(payload?.concurrency_limit)
+            ? String(payload.concurrency_limit)
+            : '-';
+          refs.requestLinksActiveProxyCount.textContent =
+            String(activeCount) + ' / ' + (limitEnabled ? concurrencyLimit : '不限');
         }
 
         for (const group of Object.values(requestLinkGroups)) {
           group.list.textContent = '';
           if (group.count) {
-            group.count.textContent = String(group.entries.length);
+            group.count.textContent = String(
+              group === requestLinkGroups.active ? activeCount : group.entries.length,
+            );
           }
           if (group.entries.length === 0) {
             const emptyItem = document.createElement('li');
@@ -12508,6 +16920,8 @@ function buildManagementHtml() {
             group.list.appendChild(createRequestLinkItem(entry));
           }
         }
+
+        renderQueuedRequestLinks(payload);
 
         const totalEntries = Number.isInteger(payload?.total_entries)
           ? payload.total_entries
@@ -12522,11 +16936,13 @@ function buildManagementHtml() {
           ' 条请求，当前全部显示 ' +
           String(entries.length) +
           ' 条；正在请求 ' +
-          String(requestLinkGroups.active.entries.length) +
+          String(activeCount) +
           '，成功 ' +
           String(requestLinkGroups.success.entries.length) +
           '，失败 ' +
           String(requestLinkGroups.failure.entries.length) +
+          '，排队 ' +
+          String(Number.isInteger(payload?.queued_count) ? payload.queued_count : 0) +
           '，最新序号 ' +
           String(latestSeq) +
           '。';
@@ -13271,8 +17687,9 @@ function buildManagementHtml() {
         }
         const scrollState = captureRequestLinkDetailScrollState(refs.requestLinkDetailBody);
         refs.requestLinkDetailTitle.textContent = '请求序号 ' + String(entry?.seq ?? '-');
+        const requestPhase = entry?.phase || entry?.status;
         refs.requestLinkDetailMeta.textContent =
-          getRequestLinkStatusLabel(entry?.status) + ' · ' +
+          getRequestLinkStatusLabel(requestPhase) + ' · ' +
           String(entry?.method || '-') + ' · ' +
           formatTimestamp(entry?.started_at || entry?.at);
         refs.requestLinkDetailBody.textContent = '';
@@ -13283,9 +17700,9 @@ function buildManagementHtml() {
             { label: 'Codex Turn ID', value: entry?.turn_id, span: 2, mono: true },
             {
               label: '请求状态',
-              value: getRequestLinkStatusLabel(entry?.status),
+              value: getRequestLinkStatusLabel(requestPhase),
               badge: true,
-              tone: getRequestLinkStatusTone(entry?.status),
+              tone: getRequestLinkStatusTone(requestPhase),
             },
             {
               label: '请求类型',
@@ -13333,6 +17750,26 @@ function buildManagementHtml() {
             { label: '最后更新', value: formatTimestamp(entry?.updated_at) },
             { label: '完成时间', value: formatTimestamp(entry?.completed_at) },
             { label: '总耗时', value: formatRequestLinkDurationChinese(entry), badge: true, tone: 'neutral' },
+            ...(entry?.queued_at ? [
+              { label: '进入队列时间', value: formatTimestamp(entry.queued_at) },
+              {
+                label: '当前排队位置',
+                value: Number.isInteger(entry?.queue_position) && entry.queue_position > 0
+                  ? '第 ' + String(entry.queue_position) + ' 位'
+                  : '-',
+                badge: true,
+                tone: 'warning',
+              },
+              { label: '获准执行时间', value: formatTimestamp(entry.execution_granted_at) },
+              {
+                label: '累计排队等待',
+                value: formatRequestLinkQueueWait(
+                  entry.queue_wait_duration_ms ?? entry.queue_wait_ms,
+                ),
+                badge: true,
+                tone: 'warning',
+              },
+            ] : []),
             { label: '上游尝试次数', value: entry?.attempt_count ?? 0, badge: true, tone: 'info' },
             { label: '内部重试次数', value: entry?.retry_count ?? 0, badge: true, tone: entry?.retry_count > 0 ? 'warning' : 'neutral' },
             { label: '客户端 / 上游状态码', value: entry, kind: 'http' },
@@ -13396,7 +17833,7 @@ function buildManagementHtml() {
           createRequestLinkContentSection(
             '返回内容',
             entry?.response_content,
-            entry?.status === 'preparing' || entry?.status === 'running'
+            entry?.status === 'queued' || entry?.status === 'preparing' || entry?.status === 'running'
               ? '返回内容尚未产生。'
               : '该请求没有可展示的返回正文。',
             'response',
@@ -13426,7 +17863,7 @@ function buildManagementHtml() {
             ui.requestLinksPath + '/' + encodeURIComponent(String(seq)),
             window.location.origin,
           );
-          const response = await fetch(detailUrl.toString(), { cache: 'no-store' });
+          const response = await fetchWithTimeout(detailUrl.toString(), { cache: 'no-store' });
           const payload = await response.json();
           if (!response.ok || payload?.ok !== true) {
             throw new Error(payload?.error?.message || '读取请求详情失败');
@@ -13468,8 +17905,10 @@ function buildManagementHtml() {
           return;
         }
         const url = new URL(ui.requestLinksPath, window.location.origin);
+        url.searchParams.set('queue_offset', String(requestLinksQueueOffset));
+        url.searchParams.set('queue_limit', String(requestLinksQueuePageSize));
         try {
-          const response = await fetch(url.toString(), { cache: 'no-store' });
+          const response = await fetchWithTimeout(url.toString(), { cache: 'no-store' });
           const payload = await response.json();
           if (!response.ok || payload?.ok !== true) {
             throw new Error(payload?.error?.message || '读取请求链接失败');
@@ -13496,7 +17935,7 @@ function buildManagementHtml() {
         url.searchParams.set('group_limit', '100');
         url.searchParams.set('per_group_limit', '50');
         try {
-          const response = await fetch(url.toString(), { cache: 'no-store' });
+          const response = await fetchWithTimeout(url.toString(), { cache: 'no-store' });
           let payload = null;
           try {
             payload = await response.json();
@@ -13566,7 +18005,7 @@ function buildManagementHtml() {
         if (requestedSinceSeq !== null) {
           url.searchParams.set('since_seq', String(lastLogSeq));
         }
-        const response = await fetch(url.toString(), { cache: 'no-store' });
+        const response = await fetchWithTimeout(url.toString(), { cache: 'no-store' });
         const payload = await response.json();
         if (!response.ok) {
           throw new Error(payload?.error?.message || '读取日志失败');
@@ -13587,7 +18026,7 @@ function buildManagementHtml() {
 
       async function loadStatus(options) {
         const refreshForm = Boolean(options?.refreshForm);
-        const response = await fetch(ui.statusPath, { cache: 'no-store' });
+        const response = await fetchWithTimeout(ui.statusPath, { cache: 'no-store' });
         const payload = await response.json();
         if (!response.ok) {
           throw new Error(payload?.error?.message || '读取状态失败');
@@ -13605,7 +18044,7 @@ function buildManagementHtml() {
           preferFormEnabled: hasLoadedForm && !refreshForm,
         });
         if (refreshForm || !hasLoadedForm) {
-          fillForm(payload.config || {});
+          fillForm(payload.config || {}, { forceProviderPool: true });
           hasLoadedForm = true;
         }
       }
@@ -13613,6 +18052,8 @@ function buildManagementHtml() {
       async function saveConfig(event) {
         event.preventDefault();
         refs.saveButton.disabled = true;
+        refs.maxConcurrentRequestsEnabledInput.disabled = true;
+        refs.maxConcurrentRequestsInput.disabled = true;
         setMessage('正在保存配置...', '');
 
         try {
@@ -13624,6 +18065,8 @@ function buildManagementHtml() {
               reasoning_equals: parseReasoningInput(),
               reasoning_match_mode: refs.reasoningMatchModeSelect.value,
               endpoints: parseEndpointsInput(),
+              max_concurrent_requests_enabled: refs.maxConcurrentRequestsEnabledInput.checked,
+              max_concurrent_requests: Number.parseInt(refs.maxConcurrentRequestsInput.value, 10),
               ...interceptPayload,
               non_stream_status_code: Number.parseInt(refs.statusCodeInput.value, 10),
               guard_retry_attempts: Number.parseInt(refs.guardRetryAttemptsInput.value, 10),
@@ -13664,6 +18107,7 @@ function buildManagementHtml() {
                 total_timeout_ms: Number.parseInt(refs.totalTimeoutMsInput.value, 10),
               },
               log_match: refs.logMatchInput.checked,
+              observability: collectObservabilityPayloadFromForm(),
               active_probe: collectActiveProbeFormPayload(),
             }),
           });
@@ -13672,7 +18116,7 @@ function buildManagementHtml() {
             throw new Error(payload?.error?.message || '保存失败');
           }
           fillStatus(payload);
-          fillForm(payload.config || {});
+          fillForm(payload.config || {}, { forceProviderPool: false });
           hasLoadedForm = true;
           await loadLogs(false);
           setMessage('配置已保存，并已对当前 gateway 立即生效。', 'success');
@@ -13680,6 +18124,9 @@ function buildManagementHtml() {
           setMessage(error?.message || String(error), 'error');
         } finally {
           refs.saveButton.disabled = false;
+          refs.maxConcurrentRequestsEnabledInput.disabled = false;
+          refs.maxConcurrentRequestsInput.disabled = false;
+          syncConcurrencyLimitControlsFromForm();
         }
       }
 
@@ -13715,9 +18162,7 @@ function buildManagementHtml() {
 
         refs.restoreButton.disabled = true;
         stoppedByRestore = true;
-        if (pollTimer) {
-          window.clearInterval(pollTimer);
-        }
+        stopPolling();
         setMessage('正在触发恢复，页面很快会失联...', '');
 
         try {
@@ -13746,22 +18191,139 @@ function buildManagementHtml() {
         }, 1200);
       }
 
+      function stopPolling() {
+        if (pollTimer) {
+          window.clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        if (historicalRefreshTimer) {
+          window.clearTimeout(historicalRefreshTimer);
+          historicalRefreshTimer = null;
+        }
+      }
+
+      function scheduleHistoricalRefresh(delayMs = 30000) {
+        if (stoppedByRestore || document.hidden || historicalRefreshTimer) {
+          return;
+        }
+        historicalRefreshTimer = window.setTimeout(async () => {
+          historicalRefreshTimer = null;
+          if (stoppedByRestore || document.hidden || historicalRefreshInFlight) {
+            scheduleHistoricalRefresh(delayMs);
+            return;
+          }
+          historicalRefreshInFlight = true;
+          try {
+            await Promise.allSettled([loadReasoningBehavior(), loadLatestHistoricalImport()]);
+          } finally {
+            historicalRefreshInFlight = false;
+            scheduleHistoricalRefresh(delayMs);
+          }
+        }, delayMs);
+      }
+
+      function scheduleLivePoll(delayMs = 2000) {
+        if (stoppedByRestore || document.hidden || pollTimer) {
+          return;
+        }
+        pollTimer = window.setTimeout(async () => {
+          pollTimer = null;
+          if (stoppedByRestore || document.hidden || livePollInFlight) {
+            scheduleLivePoll(delayMs);
+            return;
+          }
+          livePollInFlight = true;
+          try {
+            const results = await Promise.allSettled([
+              loadStatus({ refreshForm: false }),
+              loadRequestLinks(),
+              loadInterceptErrors(),
+              loadLogs(true),
+            ]);
+            const failed = results.find((result) => result.status === 'rejected');
+            if (failed && !stoppedByRestore) {
+              setMessage(failed.reason?.message || String(failed.reason), 'error');
+            }
+          } finally {
+            livePollInFlight = false;
+            scheduleLivePoll(delayMs);
+          }
+        }, delayMs);
+      }
+
       async function refreshLiveData() {
         if (stoppedByRestore) {
           return;
         }
-        await loadStatus({ refreshForm: false });
-        await loadReasoningBehavior();
-        await loadLatestHistoricalImport();
-        await loadRequestLinks();
-        await loadInterceptErrors();
-        await loadLogs(true);
+        const results = await Promise.allSettled([
+          loadStatus({ refreshForm: false }),
+          loadRequestLinks(),
+          loadInterceptErrors(),
+          loadLogs(true),
+        ]);
+        const failed = results.find((result) => result.status === 'rejected');
+        if (failed && !stoppedByRestore) {
+          setMessage(failed.reason?.message || String(failed.reason), 'error');
+        }
       }
 
       refs.form.addEventListener('submit', saveConfig);
+      refs.providerPoolAddProviderButton.addEventListener('click', addProviderPoolProvider);
+      refs.providerPoolSaveButton.addEventListener('click', saveProviderPool);
+      refs.providerPoolRefreshButton.addEventListener('click', async () => {
+        refs.providerPoolRefreshButton.disabled = true;
+        setProviderPoolMessage('正在刷新服务端配置...', '');
+        try {
+          await loadStatus({ refreshForm: true });
+          setProviderPoolMessage('已载入最新服务端配置。', 'success');
+        } catch (error) {
+          setProviderPoolMessage(error?.message || String(error), 'error');
+        } finally {
+          refs.providerPoolRefreshButton.disabled = false;
+        }
+      });
+      refs.providerPoolProviders.addEventListener('input', handleProviderPoolEditorInput);
+      refs.providerPoolProviders.addEventListener('change', handleProviderPoolEditorInput);
+      refs.providerPoolProviders.addEventListener('click', handleProviderPoolEditorAction);
+      refs.providerPoolHealthList.addEventListener('click', (event) => {
+        const trigger = event.target?.closest?.('[data-health-release]');
+        if (trigger && refs.providerPoolHealthList.contains(trigger)) {
+          void releaseProviderPoolHealth(trigger);
+        }
+      });
+      [
+        refs.providerPoolEnabledInput,
+        refs.providerPoolSelectionModeSelect,
+        refs.providerPoolFetchEnabledInput,
+        refs.providerPoolFetchLimitInput,
+        refs.providerPoolMaxQueuedRequestsInput,
+        refs.providerPoolMaxSwitchesRoundInput,
+        refs.providerPoolMaxSwitchesRequestInput,
+        refs.providerPoolModelRoutingEnabledInput,
+        refs.providerPoolCooldownEnabledInput,
+        refs.providerPoolCircuitBreakerEnabledInput,
+        refs.providerPoolAffinityEnabledInput,
+        refs.providerPoolAffinityMaxEntriesInput,
+      ].forEach((control) => {
+        control.addEventListener('input', syncProviderPoolRootDraft);
+        control.addEventListener('change', syncProviderPoolRootDraft);
+      });
       applyTheme(getStoredTheme());
       if (refs.requestLinksTables) {
         refs.requestLinksTables.addEventListener('click', (event) => {
+          const queuePageTrigger = event.target?.closest?.('[data-request-links-queue-page]');
+          if (queuePageTrigger && refs.requestLinksTables.contains(queuePageTrigger)) {
+            const direction = queuePageTrigger.getAttribute('data-request-links-queue-page');
+            if (direction === 'previous') {
+              requestLinksQueueOffset = Math.max(0, requestLinksQueueOffset - requestLinksQueueLimit);
+            } else if (direction === 'next') {
+              requestLinksQueueOffset += requestLinksQueueLimit;
+            } else {
+              return;
+            }
+            void loadRequestLinks();
+            return;
+          }
           const trigger = event.target?.closest?.('[data-request-link-seq]');
           if (!trigger || !refs.requestLinksTables.contains(trigger)) {
             return;
@@ -13868,7 +18430,10 @@ function buildManagementHtml() {
       });
       refs.reasoningMatchModeSelect.addEventListener('change', syncReasoningMatchModeFromForm);
       refs.interceptRuleModeSelect.addEventListener('change', syncInterceptRuleModeFromForm);
+      refs.observabilityPersistenceModeSelect.addEventListener('change', syncObservabilityModeFromForm);
       refs.latencyGuardEnabledInput.addEventListener('change', syncLatencyGuardControlsFromForm);
+      refs.maxConcurrentRequestsEnabledInput.addEventListener('change', syncConcurrencyLimitControlsFromForm);
+      refs.maxConcurrentRequestsInput.addEventListener('input', syncConcurrencyLimitControlsFromForm);
       for (const retryEnabledInput of [
         refs.capacityRetryEnabledInput,
         refs.http429RetryEnabledInput,
@@ -13956,6 +18521,14 @@ function buildManagementHtml() {
         runHistoricalImportAnalysis().catch((error) => setMessage(error?.message || String(error), 'error'));
       });
       refs.restoreButton.addEventListener('click', restoreConfig);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          stopPolling();
+          return;
+        }
+        scheduleLivePoll(0);
+        scheduleHistoricalRefresh(0);
+      });
       refs.suspiciousSamplesBody.addEventListener('click', (event) => {
         rememberEvidenceSummaryIntent(event, openSuspiciousEvidenceSampleKeys);
       });
@@ -13993,24 +18566,21 @@ function buildManagementHtml() {
         }
       });
 
-      loadStatus({ refreshForm: true })
-        .then(() => loadReasoningBehavior())
-        .then(() => loadLatestHistoricalImport())
-        .then(() => loadRequestLinks())
-        .then(() => loadInterceptErrors())
-        .then(() => loadLogs(false))
-        .then(() => {
-          pollTimer = window.setInterval(() => {
-            refreshLiveData().catch((error) => {
-              if (!stoppedByRestore) {
-                setMessage(error?.message || String(error), 'error');
-              }
-            });
-          }, 2000);
-        })
-        .catch((error) => {
-          setMessage(error?.message || String(error), 'error');
-        });
+      Promise.allSettled([
+        loadStatus({ refreshForm: true }),
+        loadReasoningBehavior(),
+        loadLatestHistoricalImport(),
+        loadRequestLinks(),
+        loadInterceptErrors(),
+        loadLogs(false),
+      ]).then((results) => {
+        const failed = results.find((result) => result.status === 'rejected');
+        if (failed) {
+          setMessage(failed.reason?.message || String(failed.reason), 'error');
+        }
+        scheduleLivePoll();
+        scheduleHistoricalRefresh();
+      });
     </script>
   </body>
 </html>`;
@@ -14018,6 +18588,21 @@ function buildManagementHtml() {
 
 async function handleManagementRequest(runtime, req, res, requestUrl) {
   const pathname = normalizePath(requestUrl.pathname);
+
+  if (req.method === "POST" && pathname.startsWith(`${ADMIN_BASE_PATH}/`)) {
+    const rejection = getManagementMutationRejection(runtime, req);
+    if (rejection) {
+      jsonResponse(res, 403, {
+        ok: false,
+        error: {
+          type: "access_denied",
+          code: rejection.code,
+          message: rejection.message,
+        },
+      });
+      return true;
+    }
+  }
 
   if (pathname === FAVICON_PATH) {
     res.writeHead(204);
@@ -14037,7 +18622,7 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
       ok: true,
       process_id: process.pid,
       listen: `${runtime.config.listen_host}:${runtime.config.listen_port}`,
-      config: runtime.config,
+      config: toPublicConfig(runtime.config),
       state,
       paths: {
         config_path: runtime.configPath,
@@ -14049,6 +18634,11 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
       reasoning_behavior: buildReasoningBehaviorRuntimeSnapshot(runtime),
       model_insights: buildModelInsightsSnapshot(runtime),
       active_probe: buildActiveProbeSnapshot(runtime),
+      provider_pool_runtime: getProviderPoolRuntimeSnapshot(runtime.providerPoolRuntime),
+      provider_pool_health: toPublicProviderPoolHealthSnapshot(
+        getProviderPoolHealthSnapshot(runtime.providerPoolHealthRuntime),
+      ),
+      provider_pool_affinity: runtime.providerPoolAffinityStore.snapshot(),
     });
     return true;
   }
@@ -14345,6 +18935,14 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     return true;
   }
 
+  if (pathname === CONFIG_API_PATH && req.method === "GET") {
+    jsonResponse(res, 200, {
+      ok: true,
+      config: toPublicConfig(runtime.config),
+    });
+    return true;
+  }
+
   if (pathname === INTERCEPT_ERRORS_API_PATH) {
     if (req.method !== "GET") {
       res.setHeader("allow", "GET");
@@ -14400,7 +18998,7 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     }
     jsonResponse(res, 200, {
       ok: true,
-      entry: buildRequestLinkDetail(entry),
+      entry: buildRequestLinkDetail(entry, runtime),
     });
     return true;
   }
@@ -14421,9 +19019,73 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     jsonResponse(res, 200, {
       ok: true,
       ...buildRequestLinksSnapshot(
-        runtime.monitor,
+        runtime,
         requestUrl.searchParams.get("limit"),
+        {
+          queueOffset: requestUrl.searchParams.get("queue_offset"),
+          queueLimit: requestUrl.searchParams.get("queue_limit"),
+        },
       ),
+    });
+    return true;
+  }
+
+  if (pathname === PROVIDER_POOL_HEALTH_RELEASE_API_PATH && req.method === "POST") {
+    const body = await readRequestBody(req, runtime.config.request_body_limit_bytes);
+    const payload = parseJsonSafely(body);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      jsonResponse(res, 400, {
+        ok: false,
+        error: {
+          type: "provider_pool_health_error",
+          code: "invalid_json",
+          message: "健康解除请求必须是有效 JSON 对象",
+        },
+      });
+      return true;
+    }
+    try {
+      assertProviderPoolKeys(payload, ["feature", "scope"], "request");
+      if (payload.feature !== "cooldown" && payload.feature !== "circuit_breaker") {
+        throw new Error("feature 必须是 cooldown 或 circuit_breaker");
+      }
+      const scope = resolveCurrentProviderPoolHealthScope(runtime, payload.scope);
+      const result = manualReleaseProviderPoolHealth(runtime.providerPoolHealthRuntime, {
+        feature: payload.feature,
+        scope,
+      });
+      scheduleProviderPoolHealthDeadline(runtime);
+      wakeProviderPoolDispatch(runtime);
+      jsonResponse(res, 200, {
+        ok: true,
+        changed: result.changed,
+        state: result.state,
+        scope: projectProviderPoolHealthScope(scope),
+        provider_pool_health: toPublicProviderPoolHealthSnapshot(
+          getProviderPoolHealthSnapshot(runtime.providerPoolHealthRuntime),
+        ),
+      });
+    } catch (error) {
+      jsonResponse(res, 400, {
+        ok: false,
+        error: {
+          type: "provider_pool_health_error",
+          code: "invalid_health_release",
+          message: error?.message || "健康解除请求无效",
+        },
+      });
+    }
+    return true;
+  }
+  if (pathname === PROVIDER_POOL_HEALTH_RELEASE_API_PATH) {
+    res.setHeader("allow", "POST");
+    jsonResponse(res, 405, {
+      ok: false,
+      error: {
+        type: "method_not_allowed",
+        code: "provider_pool_health_release_method_not_allowed",
+        message: "健康解除只支持 POST",
+      },
     });
     return true;
   }
@@ -14431,10 +19093,10 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
   if (pathname === CONFIG_API_PATH && req.method === "POST") {
     const body = await readRequestBody(req, runtime.config.request_body_limit_bytes);
     const payload = parseJsonSafely(body);
-    if (!payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       jsonResponse(res, 400, {
         error: {
-          message: "配置保存请求必须是有效 JSON",
+          message: "配置保存请求必须是有效 JSON 对象",
           code: "invalid_json",
         },
       });
@@ -14443,19 +19105,41 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
 
     let nextConfig;
     try {
-      nextConfig = buildEditableConfig(runtime.config, payload);
+      nextConfig = await enqueueRuntimeConfigUpdate(runtime, payload);
     } catch (error) {
-      jsonResponse(res, 400, {
-        error: {
-          message: error?.message || String(error),
-          code: "invalid_config",
-        },
-      });
-      return true;
+      if (error?.code === "config_revision_conflict") {
+        jsonResponse(res, 409, {
+          ok: false,
+          error: {
+            message: error?.message || "配置已被其它请求更新，请刷新后重试",
+            type: "config_error",
+            code: "config_revision_conflict",
+            current_revision: error.current_revision,
+          },
+        });
+        return true;
+      }
+      if (error?.code === "invalid_config") {
+        jsonResponse(res, 400, {
+          error: {
+            message: error?.message || String(error),
+            code: "invalid_config",
+          },
+        });
+        return true;
+      }
+      if (error?.code === "config_write_failed") {
+        jsonResponse(res, 500, {
+          error: {
+            message: "配置文件写入失败，当前配置未变更",
+            type: "config_error",
+            code: "config_write_failed",
+          },
+        });
+        return true;
+      }
+      throw error;
     }
-    await writeConfig(runtime.configPath, nextConfig);
-    runtime.config = nextConfig;
-    scheduleActiveProbes(runtime);
     const ruleTarget =
       nextConfig.intercept_rule_mode === INTERCEPT_RULE_MODE_FINAL_ONLY_HIGH_XHIGH
         ? "final_answer_only_high_xhigh efforts=high,xhigh exclude_reasoning_tokens=0"
@@ -14469,7 +19153,7 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     jsonResponse(res, 200, {
       ok: true,
       message: "配置已保存并立即生效",
-      config: runtime.config,
+      config: toPublicConfig(nextConfig),
       state,
       paths: {
         config_path: runtime.configPath,
@@ -14481,6 +19165,11 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
       reasoning_behavior: buildReasoningBehaviorRuntimeSnapshot(runtime),
       model_insights: buildModelInsightsSnapshot(runtime),
       active_probe: buildActiveProbeSnapshot(runtime),
+      provider_pool_runtime: getProviderPoolRuntimeSnapshot(runtime.providerPoolRuntime),
+      provider_pool_health: toPublicProviderPoolHealthSnapshot(
+        getProviderPoolHealthSnapshot(runtime.providerPoolHealthRuntime),
+      ),
+      provider_pool_affinity: runtime.providerPoolAffinityStore.snapshot(),
     });
     return true;
   }
@@ -14509,7 +19198,7 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
       jsonResponse(res, 409, {
         ok: false,
         message: "主动探针正在运行中，请稍后再试",
-        config: runtime.config,
+        config: toPublicConfig(runtime.config),
         state,
         paths: {
           config_path: runtime.configPath,
@@ -14534,7 +19223,7 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     jsonResponse(res, 202, {
       ok: true,
       message: "主动探针已开始，请稍后查看状态",
-      config: runtime.config,
+      config: toPublicConfig(runtime.config),
       state,
       paths: {
         config_path: runtime.configPath,
@@ -14570,18 +19259,7 @@ async function handleManagementRequest(runtime, req, res, requestUrl) {
     });
     res.on("finish", () => {
       const exitTimer = setTimeout(() => {
-        if (runtime.server) {
-          runtime.server.close(() => {
-            process.exit(0);
-          });
-        } else {
-          process.exit(0);
-        }
-
-        const hardExitTimer = setTimeout(() => {
-          process.exit(0);
-        }, 600);
-        hardExitTimer.unref();
+        requestGatewayShutdown(runtime, 0);
       }, 120);
       exitTimer.unref();
     });
@@ -14614,6 +19292,1056 @@ function buildUpstreamUrl(baseUrl, requestUrl) {
   return upstream.toString();
 }
 
+function isProviderPoolSupportedPath(pathname) {
+  return PROVIDER_POOL_SUPPORTED_PATHS.has(normalizePath(pathname));
+}
+
+function createProviderPoolDispatchError(message, code, statusCode = 503) {
+  const error = new Error(message);
+  error.code = code;
+  error.statusCode = statusCode;
+  error.errorType = "provider_pool_error";
+  return error;
+}
+
+function createGatewayShuttingDownError() {
+  const error = createProviderPoolDispatchError(
+    "gateway is shutting down",
+    "gateway_shutting_down",
+  );
+  error.errorType = "codex_retry_gateway_error";
+  return error;
+}
+
+function buildProviderPoolRouteRuntimeIdentity(providerRuntimeIdentity, routeId, routedModel) {
+  return JSON.stringify([
+    "route",
+    providerRuntimeIdentity,
+    routeId || "passthrough",
+    routeId ? routedModel || "" : "",
+  ]);
+}
+
+function buildProviderPoolHealthConfig(providerPoolRuntime, providerPool) {
+  const sourcePool = providerPool || {};
+  const runtimeProviders = providerPoolRuntime?.providers || [];
+  const runtimeProviderById = new Map(
+    runtimeProviders.map((provider) => [provider.id, provider]),
+  );
+  const providers = (sourcePool.providers || []).map((provider) => {
+    const runtimeProvider = runtimeProviderById.get(provider.id);
+    const accounts = (provider.accounts || []).map((account) => {
+      const runtimeAccount = runtimeProvider?.accountById?.get(account.id);
+      return {
+        id: account.id,
+        enabled: account.enabled !== false,
+        runtime_identity: runtimeAccount?.runtimeIdentity || account.id,
+      };
+    });
+    return {
+      id: provider.id,
+      cooldown_mode: provider.cooldown_mode,
+      circuit_breaker_mode: provider.circuit_breaker_mode,
+      runtime_identity: runtimeProvider?.runtimeIdentity || provider.id,
+      accounts,
+      model_routing: {
+        routes: [
+          {
+            id: "passthrough",
+            runtime_identity: buildProviderPoolRouteRuntimeIdentity(
+              runtimeProvider?.runtimeIdentity || provider.id,
+              null,
+              null,
+            ),
+          },
+          ...(provider.model_routing?.routes || []).map((route) => ({
+            id: route.id,
+            runtime_identity: buildProviderPoolRouteRuntimeIdentity(
+              runtimeProvider?.runtimeIdentity || provider.id,
+              route.id,
+              route.routed_model,
+            ),
+          })),
+        ],
+      },
+    };
+  });
+  return {
+    cooldown: sourcePool.cooldown,
+    circuit_breaker: sourcePool.circuit_breaker,
+    providers,
+  };
+}
+
+function retireDrainedProviderPoolHealthIdentities(runtime, providerPoolRuntime) {
+  if (!runtime.providerPoolHealthRuntime || !providerPoolRuntime) return;
+  const retire = (identity) => {
+    try {
+      retireProviderPoolHealthIdentity(runtime.providerPoolHealthRuntime, identity);
+    } catch {
+      try {
+        runtime.logger("[provider-pool-health] phase=identity_retire code=record_failed");
+      } catch {
+        // 健康 tombstone 清理失败不能影响配置发布。
+      }
+    }
+  };
+  for (const provider of providerPoolRuntime.providers) {
+    if (provider.identityEntry.inflight === 0) {
+      retire({
+        kind: "provider",
+        providerId: provider.id,
+        providerRuntimeIdentity: provider.runtimeIdentity,
+      });
+    }
+    for (const account of provider.accounts) {
+      if (account.identityEntry.inflight === 0) {
+        retire({
+          kind: "account",
+          providerId: provider.id,
+          accountId: account.id,
+          providerRuntimeIdentity: provider.runtimeIdentity,
+          accountRuntimeIdentity: account.runtimeIdentity,
+        });
+      }
+    }
+    retire({
+      kind: "route",
+      providerId: provider.id,
+      accountId: null,
+      routeId: "passthrough",
+      providerRuntimeIdentity: provider.runtimeIdentity,
+      routeRuntimeIdentity: buildProviderPoolRouteRuntimeIdentity(
+        provider.runtimeIdentity,
+        null,
+        null,
+      ),
+    });
+    for (const route of provider.config.model_routing?.routes || []) {
+      retire({
+        kind: "route",
+        providerId: provider.id,
+        accountId: null,
+        routeId: route.id,
+        providerRuntimeIdentity: provider.runtimeIdentity,
+        routeRuntimeIdentity: buildProviderPoolRouteRuntimeIdentity(
+          provider.runtimeIdentity,
+          route.id,
+          route.routed_model,
+        ),
+      });
+    }
+  }
+}
+
+function projectProviderPoolHealthScope(scope) {
+  return {
+    kind: scope.kind,
+    provider_id: scope.providerId,
+    account_id: scope.accountId || null,
+    route_id: scope.routeId || null,
+  };
+}
+
+function toPublicProviderPoolHealthSnapshot(snapshot) {
+  const projectEntry = (entry) => ({
+    scope: projectProviderPoolHealthScope(entry.scope),
+    state: entry.state,
+    epoch: entry.epoch,
+    deadline_ms: entry.deadlineMs,
+    remaining_ms: entry.remainingMs,
+    half_open_occupied: entry.halfOpenOccupied,
+    recovery_factor_bps: entry.recoveryFactorBps,
+    last_failure_at_ms: entry.lastFailureAtMs,
+    counters: { ...entry.counters },
+  });
+  return {
+    now_ms: snapshot.nowMs,
+    cooldown_enabled: snapshot.cooldownEnabled,
+    circuit_breaker_enabled: snapshot.circuitBreakerEnabled,
+    next_deadline_ms: snapshot.nextDeadlineMs,
+    cooldowns: snapshot.cooldowns.map(projectEntry),
+    breakers: snapshot.breakers.map(projectEntry),
+    history: snapshot.history.map((entry) => ({
+      ...entry,
+      scope: projectProviderPoolHealthScope(entry.scope),
+    })),
+  };
+}
+
+function resolveCurrentProviderPoolHealthScope(runtime, input) {
+  assertProviderPoolKeys(
+    input,
+    ["kind", "provider_id", "account_id", "route_id"],
+    "scope",
+  );
+  const kind = input.kind;
+  if (kind !== "provider" && kind !== "account" && kind !== "route") {
+    throw new Error("scope.kind 必须是 provider、account 或 route");
+  }
+  const providerId = normalizeProviderPoolId(input.provider_id, "scope.provider_id");
+  const provider = runtime.providerPoolRuntime?.providerById?.get(providerId);
+  if (!provider) throw new Error("scope.provider_id 不存在或当前未启用");
+  const resolved = {
+    kind,
+    providerId,
+    accountId: null,
+    routeId: null,
+    providerRuntimeIdentity: provider.runtimeIdentity,
+    accountRuntimeIdentity: null,
+    routeRuntimeIdentity: null,
+  };
+  if (kind === "account") {
+    const accountId = normalizeProviderPoolId(input.account_id, "scope.account_id");
+    const account = provider.accountById.get(accountId);
+    if (!account) throw new Error("scope.account_id 不存在");
+    resolved.accountId = accountId;
+    resolved.accountRuntimeIdentity = account.runtimeIdentity;
+  }
+  if (kind === "route") {
+    const routeId = normalizeProviderPoolText(
+      input.route_id,
+      "",
+      "scope.route_id",
+      { maximumLength: 256 },
+    );
+    if (routeId === "passthrough") {
+      resolved.routeId = routeId;
+      resolved.routeRuntimeIdentity = buildProviderPoolRouteRuntimeIdentity(
+        provider.runtimeIdentity,
+        null,
+        null,
+      );
+    } else {
+      const route = provider.config.model_routing?.routes?.find((item) => item.id === routeId);
+      if (!route) throw new Error("scope.route_id 不存在");
+      resolved.routeId = route.id;
+      resolved.routeRuntimeIdentity = buildProviderPoolRouteRuntimeIdentity(
+        provider.runtimeIdentity,
+        route.id,
+        route.routed_model,
+      );
+    }
+  }
+  return resolved;
+}
+
+function buildProviderPoolHealthHooks(runtime) {
+  return {
+    getDecision(target, options = {}) {
+      if (!runtime.providerPoolHealthRuntime) {
+        return {
+          allowed: true,
+          recoveryFactorBps: 10_000,
+          effectiveConcurrency: options.configuredConcurrency,
+        };
+      }
+      return getProviderPoolHealthDecision(
+        runtime.providerPoolHealthRuntime,
+        target,
+        options,
+      );
+    },
+    reserve(target) {
+      if (!runtime.providerPoolHealthRuntime) {
+        return { allowed: true, recoveryFactorBps: 10_000 };
+      }
+      return tryAcquireProviderPoolHealthProbe(
+        runtime.providerPoolHealthRuntime,
+        target,
+      );
+    },
+    releaseProbe(token) {
+      if (!runtime.providerPoolHealthRuntime) return false;
+      return releaseProviderPoolHealthProbe(runtime.providerPoolHealthRuntime, token);
+    },
+    retireIdentity(identity) {
+      if (!runtime.providerPoolHealthRuntime) return null;
+      return retireProviderPoolHealthIdentity(
+        runtime.providerPoolHealthRuntime,
+        identity,
+      );
+    },
+  };
+}
+
+function wakeProviderPoolDispatch(runtime) {
+  if (runtime.providerPoolRuntime?.acceptingDispatch) {
+    drainProviderPoolDispatchWaiters(runtime.providerPoolRuntime);
+  }
+}
+
+function scheduleProviderPoolHealthDeadline(runtime) {
+  if (runtime.providerPoolHealthTimer) {
+    clearTimeout(runtime.providerPoolHealthTimer);
+    runtime.providerPoolHealthTimer = null;
+  }
+  const healthRuntime = runtime.providerPoolHealthRuntime;
+  if (!healthRuntime || runtime.shutting_down) return;
+  const snapshot = getProviderPoolHealthSnapshot(healthRuntime);
+  if (!Number.isFinite(snapshot.nextDeadlineMs)) return;
+  const delayMs = Math.max(
+    0,
+    Math.min(PROVIDER_POOL_MAX_TIMER_MS, snapshot.nextDeadlineMs - Date.now()),
+  );
+  runtime.providerPoolHealthTimer = setTimeout(() => {
+    runtime.providerPoolHealthTimer = null;
+    refreshProviderPoolHealth(healthRuntime);
+    wakeProviderPoolDispatch(runtime);
+    scheduleProviderPoolHealthDeadline(runtime);
+  }, delayMs);
+  runtime.providerPoolHealthTimer.unref?.();
+}
+
+function scheduleProviderPoolAffinityCleanup(runtime) {
+  if (runtime.providerPoolAffinityTimer) {
+    clearTimeout(runtime.providerPoolAffinityTimer);
+    runtime.providerPoolAffinityTimer = null;
+  }
+  if (!runtime.providerPoolAffinityStore || runtime.shutting_down) return;
+  const snapshot = runtime.providerPoolAffinityStore.snapshot();
+  const delayMs = Math.max(
+    0,
+    Math.min(PROVIDER_POOL_MAX_TIMER_MS, snapshot.nextCleanupAtMs - Date.now()),
+  );
+  runtime.providerPoolAffinityTimer = setTimeout(() => {
+    runtime.providerPoolAffinityTimer = null;
+    try {
+      runtime.providerPoolAffinityStore.cleanupIfDue();
+    } catch {
+      try {
+        runtime.logger("[provider-pool-affinity] phase=cleanup code=cleanup_failed");
+      } catch {
+        // affinity 清理故障不能影响代理主链。
+      }
+    }
+    scheduleProviderPoolAffinityCleanup(runtime);
+  }, delayMs);
+  runtime.providerPoolAffinityTimer.unref?.();
+}
+
+function publishProviderPoolAffinityConfig(runtime) {
+  runtime.providerPoolAffinityStore.updateConfig(
+    runtime.config.provider_pool?.stateful_affinity || {},
+  );
+  scheduleProviderPoolAffinityCleanup(runtime);
+}
+
+function createGatewayProviderPoolHealthRuntime(runtime) {
+  const providerPoolRuntime = runtime.providerPoolRuntime;
+  const providerPool = runtime.config.provider_pool || {};
+  const healthRuntime = createProviderPoolHealthRuntime(
+    buildProviderPoolHealthConfig(providerPoolRuntime, providerPool),
+    {
+      onWake: () => {
+        wakeProviderPoolDispatch(runtime);
+        scheduleProviderPoolHealthDeadline(runtime);
+      },
+    },
+  );
+  runtime.providerPoolHealthRuntime = healthRuntime;
+  if (providerPoolRuntime) {
+    setProviderPoolRuntimeHealthHooks(
+      providerPoolRuntime,
+      buildProviderPoolHealthHooks(runtime),
+    );
+  }
+  scheduleProviderPoolHealthDeadline(runtime);
+  return healthRuntime;
+}
+
+function publishProviderPoolHealthConfig(runtime) {
+  const nextHealthConfig = buildProviderPoolHealthConfig(
+    runtime.providerPoolRuntime,
+    runtime.config.provider_pool || {},
+  );
+  if (!runtime.providerPoolHealthRuntime) {
+    createGatewayProviderPoolHealthRuntime(runtime);
+    return;
+  }
+  updateProviderPoolHealthConfig(runtime.providerPoolHealthRuntime, nextHealthConfig);
+  if (runtime.providerPoolRuntime) {
+    setProviderPoolRuntimeHealthHooks(
+      runtime.providerPoolRuntime,
+      buildProviderPoolHealthHooks(runtime),
+    );
+  }
+  scheduleProviderPoolHealthDeadline(runtime);
+}
+
+const PROVIDER_POOL_AUTH_ERROR_CODES = new Set([
+  "authentication_error",
+  "invalid_api_key",
+  "invalid_authentication",
+  "unauthorized",
+]);
+const PROVIDER_POOL_MODEL_ERROR_CODES = new Set([
+  "invalid_model",
+  "model_not_found",
+  "model_not_supported",
+  "unsupported_model",
+]);
+
+function extractProviderPoolErrorEnvelope(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  if (payload.error && typeof payload.error === "object" && !Array.isArray(payload.error)) {
+    return payload.error;
+  }
+  if (
+    payload.response?.error &&
+    typeof payload.response.error === "object" &&
+    !Array.isArray(payload.response.error)
+  ) {
+    return payload.response.error;
+  }
+  if (
+    (payload.type === "error" || payload.type === "response.failed") &&
+    typeof payload.code === "string"
+  ) {
+    return payload;
+  }
+  return null;
+}
+
+function classifyProviderPoolHealthFailure(status, payload, _upstreamPolicy) {
+  const envelope = extractProviderPoolErrorEnvelope(payload);
+  const errorCode = typeof envelope?.code === "string"
+    ? envelope.code.trim().toLowerCase()
+    : "";
+  if (status === 401 || PROVIDER_POOL_AUTH_ERROR_CODES.has(errorCode)) return "auth";
+  if (status === 429) return "http_429";
+  if (PROVIDER_POOL_MODEL_ERROR_CODES.has(errorCode)) return "model_error";
+  if (payloadHasUpstreamCapacityErrorCode(payload)) return "capacity";
+  if (Number.isInteger(status) && status >= 500 && status <= 599) return "http_5xx";
+  return null;
+}
+
+function buildProviderPoolHealthOutcomeTarget(lease) {
+  return {
+    providerId: lease.providerId,
+    accountId: lease.accountId,
+    routeId: lease.healthRouteKnown === false
+      ? null
+      : lease.healthRouteId || "passthrough",
+    providerRuntimeIdentity: lease.providerRuntimeIdentity,
+    accountRuntimeIdentity: lease.accountRuntimeIdentity,
+    routeRuntimeIdentity: lease.healthRouteRuntimeIdentity,
+  };
+}
+
+function writeProviderPoolAttemptHealthAfter(sample, outcome, mutation = null) {
+  if (!sample) return;
+  sample.health_after = {
+    outcome,
+    family: normalizeNonEmptyString(mutation?.family),
+    ignored: mutation?.ignored === true,
+    duplicate: mutation?.duplicate === true,
+    provider_cooldown_activated: mutation?.providerCooldownActivated === true,
+    applied_probe_claims: Number.isSafeInteger(mutation?.appliedProbeClaims)
+      ? mutation.appliedProbeClaims
+      : null,
+    recovery_advanced: Number.isSafeInteger(mutation?.recoveryAdvanced)
+      ? mutation.recoveryAdvanced
+      : null,
+  };
+}
+
+function createProviderPoolAttemptHealthRecorder(runtime, lease, requestTracking, sample) {
+  let settled = false;
+  const target = buildProviderPoolHealthOutcomeTarget(lease);
+  const logRecordFailure = (phase) => {
+    try {
+      runtime.logger(`[provider-pool-health] phase=${phase} code=record_failed`);
+    } catch {
+      // 健康观测故障不能覆盖代理终态。
+    }
+  };
+  return {
+    get settled() {
+      return settled;
+    },
+    recordResponse({
+      status,
+      payload = null,
+      upstreamPolicy = null,
+      headers = null,
+      successfulResponse = null,
+    }) {
+      if (settled) return null;
+      settled = true;
+      const family = classifyProviderPoolHealthFailure(status, payload, upstreamPolicy);
+      const hasErrorEnvelope = Boolean(extractProviderPoolErrorEnvelope(payload));
+      const inferredSuccessfulResponse =
+        Number.isInteger(status) &&
+        status >= 200 &&
+        status < 300 &&
+        !hasErrorEnvelope &&
+        !hasExplicitResponseFailureSemantics(payload);
+      // Responses SSE 必须由终态解析器确认成功，显式 false 不能被 HTTP 2xx 覆盖。
+      const shouldRecordSuccess =
+        successfulResponse === true ||
+        (successfulResponse == null && inferredSuccessfulResponse);
+      try {
+        if (
+          lease.healthRouteKnown === false &&
+          (family === "model_error" || family === "capacity")
+        ) {
+          writeProviderPoolAttemptHealthAfter(sample, family, {
+            family,
+            ignored: true,
+          });
+          return null;
+        }
+        if (family) {
+          const mutation = recordProviderPoolHealthFailure(runtime.providerPoolHealthRuntime, {
+            ...target,
+            gatewayRequestId: requestTracking.gateway_request_id,
+            family,
+            retryAfterMs: family === "http_429"
+              ? parseRetryAfterMs(headers?.get?.("retry-after"))
+              : null,
+            probeToken: lease.healthProbeToken,
+          });
+          writeProviderPoolAttemptHealthAfter(sample, family, mutation);
+          return mutation;
+        }
+        if (shouldRecordSuccess) {
+          const mutation = recordProviderPoolHealthSuccess(runtime.providerPoolHealthRuntime, {
+            ...target,
+            healthContext: lease.healthContext,
+            probeToken: lease.healthProbeToken,
+          });
+          writeProviderPoolAttemptHealthAfter(sample, "success", mutation);
+          return mutation;
+        }
+        writeProviderPoolAttemptHealthAfter(sample, "no_change");
+      } catch {
+        writeProviderPoolAttemptHealthAfter(sample, "record_failed");
+        logRecordFailure("response");
+      }
+      return null;
+    },
+    recordTransportFailure() {
+      if (settled) return null;
+      settled = true;
+      try {
+        const mutation = recordProviderPoolHealthFailure(runtime.providerPoolHealthRuntime, {
+          ...target,
+          gatewayRequestId: requestTracking.gateway_request_id,
+          family: "transport",
+          probeToken: lease.healthProbeToken,
+        });
+        writeProviderPoolAttemptHealthAfter(sample, "transport_failure", mutation);
+        return mutation;
+      } catch {
+        writeProviderPoolAttemptHealthAfter(sample, "record_failed");
+        logRecordFailure("transport");
+        return null;
+      }
+    },
+  };
+}
+
+/** 将本次不可变 provider lease 事实写入 attempt 样本。 */
+function applyProviderPoolLeaseToReasoningSample(sample, lease, options = {}) {
+  if (!sample || !lease) return;
+  sample.provider_id = lease.providerId;
+  sample.account_id = lease.accountId;
+  sample.route_id = lease.routeId || null;
+  sample.config_revision = lease.configRevision;
+  sample.requested_model = normalizeNonEmptyString(options.requestedModel);
+  sample.routed_model = normalizeNonEmptyString(lease.routedModel);
+  sample.selection_mode = normalizeNonEmptyString(lease.selectionMode);
+  sample.selection_reason =
+    normalizeNonEmptyString(options.selectionReason) || sample.selection_mode;
+  sample.switch_index = Number.isSafeInteger(options.switchIndex) ? options.switchIndex : 0;
+  sample.health_before = {
+    reason: normalizeNonEmptyString(lease.healthReasonBefore),
+    recovery_factor_bps: Number.isSafeInteger(lease.healthRecoveryFactorBps)
+      ? lease.healthRecoveryFactorBps
+      : null,
+    effective_concurrency: Number.isSafeInteger(lease.healthEffectiveConcurrency)
+      ? lease.healthEffectiveConcurrency
+      : null,
+  };
+  sample.half_open_probe = lease.healthHalfOpenProbe === true;
+  sample.lease_acquired_at_ms = Number.isFinite(lease.acquiredAtMs)
+    ? lease.acquiredAtMs
+    : null;
+}
+
+function getCurrentProviderPoolRuntime(runtime) {
+  const providerPool = runtime.config?.provider_pool;
+  if (!providerPool?.enabled) {
+    if (runtime.providerPoolRuntime) {
+      retireProviderPoolRuntime(runtime.providerPoolRuntime, "provider_pool_disabled");
+      runtime.providerPoolRuntime = null;
+    }
+    return null;
+  }
+  const configRevision = normalizeConfigRevision(runtime.config?.config_revision);
+  if (
+    !runtime.providerPoolRuntime ||
+    runtime.providerPoolRuntime.config !== providerPool ||
+    runtime.providerPoolRuntime.configRevision !== configRevision
+  ) {
+    if (runtime.providerPoolRuntime) {
+      retireProviderPoolRuntime(runtime.providerPoolRuntime, "runtime_replaced");
+    }
+    runtime.providerPoolRuntime = createProviderPoolRuntime(providerPool, {
+      configRevision,
+      sharedState: runtime.providerPoolSharedState,
+      healthHooks: buildProviderPoolHealthHooks(runtime),
+    });
+  }
+  return runtime.providerPoolRuntime;
+}
+
+function getInitialUpstreamBaseUrl(config) {
+  if (!config.provider_pool?.enabled) {
+    return config.upstream_base_url;
+  }
+  const firstEnabledProvider = config.provider_pool.providers.find(
+    (provider) => provider.enabled !== false,
+  );
+  return firstEnabledProvider?.base_url || config.upstream_base_url;
+}
+
+function buildProviderPoolAttemptBody(sourceBody, sourceJson, routedModel) {
+  if (!sourceJson || typeof sourceJson !== "object" || Array.isArray(sourceJson)) {
+    return Buffer.from(sourceBody);
+  }
+  const attemptJson = cloneJsonValue(sourceJson);
+  if (typeof routedModel === "string" && routedModel.length > 0) {
+    attemptJson.model = routedModel;
+  }
+  return Buffer.from(JSON.stringify(attemptJson), "utf8");
+}
+
+function isProviderPoolAffinityEnabled(config, pathname) {
+  return Boolean(
+    config.provider_pool?.enabled &&
+    config.provider_pool?.stateful_affinity?.enabled &&
+    isResponsesPath(pathname),
+  );
+}
+
+function resolveCurrentProviderPoolAffinityConstraint(providerPoolRuntime, binding) {
+  if (!providerPoolRuntime || !binding) return null;
+  const provider = providerPoolRuntime.providerById.get(binding.providerId);
+  const account = provider?.accountById.get(binding.accountId);
+  if (
+    !provider ||
+    !account ||
+    provider.config.enabled === false ||
+    account.config.enabled === false ||
+    provider.config.base_url !== binding.providerEndpointIdentity ||
+    (provider.config.state_namespace || provider.id) !== binding.stateNamespace ||
+    (account.config.state_scope_id || account.id) !== binding.accountStateScopeId ||
+    account.runtimeIdentity !== binding.configIdentity
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    providerId: binding.providerId,
+    providerEndpointIdentity: binding.providerEndpointIdentity,
+    providerRuntimeIdentity: provider.runtimeIdentity,
+    accountId: binding.accountId,
+    accountStateScopeId: binding.accountStateScopeId,
+    accountRuntimeIdentity: account.runtimeIdentity,
+    routedModel: binding.routedModel,
+    routeId: binding.routeId || null,
+    stateNamespace: binding.stateNamespace,
+    configIdentity: binding.configIdentity,
+  });
+}
+
+function buildProviderPoolAffinityBindingIdentity(lease) {
+  if (
+    !lease ||
+    typeof lease.routedModel !== "string" ||
+    lease.routedModel.length === 0
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    providerId: lease.providerId,
+    providerEndpointIdentity: lease.providerConfig.base_url,
+    accountId: lease.accountId,
+    accountStateScopeId:
+      lease.accountConfig.state_scope_id || lease.accountId,
+    routedModel: lease.routedModel,
+    routeId: lease.routeId || null,
+    stateNamespace:
+      lease.providerConfig.state_namespace || lease.providerId,
+    configIdentity: lease.accountRuntimeIdentity,
+  });
+}
+
+function isProviderPoolAffinityStateNotFound(providerConfig, payload) {
+  const envelope = extractProviderPoolErrorEnvelope(payload);
+  const codes = providerConfig?.responses_state_not_found_codes || [];
+  return Boolean(
+    envelope &&
+    typeof envelope.code === "string" &&
+    envelope.param === "previous_response_id" &&
+    codes.includes(envelope.code),
+  );
+}
+
+/**
+ * 生成 Responses discovery 的状态域键；credential/runtime identity 不属于上游状态域。
+ */
+function buildProviderPoolAffinityScopeKey(candidate) {
+  if (!candidate) return null;
+  return JSON.stringify([
+    candidate.stateNamespace,
+    candidate.providerEndpointIdentity,
+    candidate.accountStateScopeId,
+    candidate.routedModel,
+  ]);
+}
+
+/**
+ * 按当前 runtime 重新冻结 discovery 候选，同时保留已明确拒绝 previous_response_id 的状态域。
+ */
+function refreshProviderPoolAffinityDiscoveryContext(context, poolRuntime, requestTask) {
+  if (context?.mode !== "discover") return context;
+  const sourceCandidates = listProviderPoolAffinityCandidates(poolRuntime, requestTask);
+  const rejectedStateScopeKeys = context.rejectedStateScopeKeys instanceof Set
+    ? context.rejectedStateScopeKeys
+    : new Set();
+  const candidates = sourceCandidates.filter((candidate) =>
+    !rejectedStateScopeKeys.has(buildProviderPoolAffinityScopeKey(candidate))
+  );
+  context.candidateRuntime = poolRuntime;
+  context.sourceCandidateCount = sourceCandidates.length;
+  context.rejectedStateScopeKeys = rejectedStateScopeKeys;
+  context.candidates = Object.freeze(candidates);
+  context.candidateIndex = 0;
+  context.constraint = null;
+  return context;
+}
+
+/**
+ * 创建只在本次请求内存活的 Responses affinity discovery 上下文。
+ */
+function createProviderPoolAffinityDiscoveryContext(poolRuntime, requestTask, options) {
+  const context = {
+    mode: "discover",
+    previousResponseId: options.previousResponseId,
+    binding: options.binding || null,
+    staleBinding: options.staleBinding || null,
+    constraint: null,
+    candidateRuntime: null,
+    sourceCandidateCount: 0,
+    candidates: Object.freeze([]),
+    candidateIndex: 0,
+    rejectedStateScopeKeys: options.rejectedStateScopeKeys instanceof Set
+      ? options.rejectedStateScopeKeys
+      : new Set(),
+  };
+  return refreshProviderPoolAffinityDiscoveryContext(context, poolRuntime, requestTask);
+}
+
+function commitProviderPoolAffinitySuccess(runtime, context, lease, responseId) {
+  if (!context || !lease || typeof responseId !== "string" || responseId.length === 0) {
+    return false;
+  }
+  const binding = buildProviderPoolAffinityBindingIdentity(lease);
+  if (!binding) return false;
+  const currentConstraint = resolveCurrentProviderPoolAffinityConstraint(
+    getCurrentProviderPoolRuntime(runtime),
+    binding,
+  );
+  if (!currentConstraint) return false;
+  try {
+    let result;
+    if (context.mode === "new") {
+      result = runtime.providerPoolAffinityStore.bind(responseId, binding);
+    } else if (
+      (context.mode === "hit" || context.mode === "discover") &&
+      typeof context.previousResponseId === "string" &&
+      context.previousResponseId.length > 0
+    ) {
+      result =
+        context.mode === "hit" && context.binding
+          ? runtime.providerPoolAffinityStore.compareAndBindMany(
+              [context.previousResponseId, responseId],
+              binding,
+              {
+                expectedResponseId: context.previousResponseId,
+                expectedBinding: context.binding,
+              },
+            )
+          : context.mode === "discover" && context.staleBinding
+          ? runtime.providerPoolAffinityStore.compareAndReplaceMany(
+              [context.previousResponseId, responseId],
+              binding,
+              {
+                expectedResponseId: context.previousResponseId,
+                expectedBinding: context.staleBinding,
+              },
+            )
+          : runtime.providerPoolAffinityStore.bindManyAtomic(
+              [context.previousResponseId, responseId],
+              binding,
+            );
+    } else {
+      return false;
+    }
+    return result?.ok === true;
+  } catch {
+    try {
+      runtime.logger("[provider-pool-affinity] phase=bind code=bind_failed");
+    } catch {
+      // affinity 写入失败不能覆盖已经成功的上游响应。
+    }
+    return false;
+  }
+}
+
+function applyProviderPoolCredential(headers, accountConfig) {
+  for (const headerName of [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "cookie",
+  ]) {
+    headers.delete(headerName);
+  }
+  const apiKey = accountConfig?.credential?.api_key;
+  if (typeof apiKey !== "string" || apiKey.length === 0) {
+    throw createProviderPoolDispatchError(
+      "selected provider account has no configured credential",
+      "provider_pool_credential_unavailable",
+    );
+  }
+  headers.set("authorization", `Bearer ${apiKey}`);
+}
+
+/** 选择既不含完整 key、也不含其首字节的标记，避免 marker 重新泄漏 key 或其 EOF 前缀。 */
+function selectProviderCredentialRedaction(secret) {
+  const needle = Buffer.from(secret, "utf8");
+  for (const text of PROVIDER_CREDENTIAL_REDACTION_TEXT_CANDIDATES) {
+    const bytes = Buffer.from(text, "utf8");
+    if (!bytes.includes(needle[0]) && bytes.indexOf(needle) < 0) {
+      return { text, bytes };
+    }
+  }
+  throw new Error("无法为 provider credential 选择安全脱敏标记");
+}
+
+/** 构建字节模式的 KMP 前缀表，用于保留跨 chunk 的最短必要匹配状态。 */
+function buildExactByteSequencePrefixTable(needle) {
+  const prefixTable = new Uint32Array(needle.length);
+  let prefixLength = 0;
+  let index = 1;
+  while (index < needle.length) {
+    if (needle[index] === needle[prefixLength]) {
+      prefixLength += 1;
+      prefixTable[index] = prefixLength;
+      index += 1;
+    } else if (prefixLength > 0) {
+      prefixLength = prefixTable[prefixLength - 1];
+    } else {
+      index += 1;
+    }
+  }
+  return prefixTable;
+}
+
+/** 返回 source 尾部仍可能在后续 chunk 中组成完整 needle 的字节数。 */
+function findExactByteSequencePendingLength(source, needle, prefixTable) {
+  let matchedLength = 0;
+  for (const byte of source) {
+    while (matchedLength > 0 && byte !== needle[matchedLength]) {
+      matchedLength = prefixTable[matchedLength - 1];
+    }
+    if (byte === needle[matchedLength]) {
+      matchedLength += 1;
+    }
+    if (matchedLength === needle.length) {
+      matchedLength = prefixTable[matchedLength - 1];
+    }
+  }
+  return matchedLength;
+}
+
+function replaceExactByteSequenceOnce(source, needle, replacement) {
+  const output = [];
+  let offset = 0;
+  while (offset <= source.length - needle.length) {
+    const matchIndex = source.indexOf(needle, offset);
+    if (matchIndex < 0) break;
+    if (matchIndex > offset) output.push(source.subarray(offset, matchIndex));
+    output.push(replacement);
+    offset = matchIndex + needle.length;
+  }
+  if (output.length === 0) return source;
+  if (offset < source.length) output.push(source.subarray(offset));
+  return Buffer.concat(output);
+}
+
+/** 删除替换边界新合成的完整 key；只有确实发生碰撞时才分配匹配状态。 */
+function removeExactByteSequenceOccurrences(source, needle, prefixTable) {
+  if (source.indexOf(needle) < 0) return source;
+  const output = Buffer.allocUnsafe(source.length);
+  const matchedLengths = new Uint16Array(source.length);
+  let outputLength = 0;
+  let matchedLength = 0;
+  for (const byte of source) {
+    while (matchedLength > 0 && byte !== needle[matchedLength]) {
+      matchedLength = prefixTable[matchedLength - 1];
+    }
+    if (byte === needle[matchedLength]) matchedLength += 1;
+    output[outputLength] = byte;
+    matchedLengths[outputLength] = matchedLength;
+    outputLength += 1;
+    if (matchedLength === needle.length) {
+      outputLength -= needle.length;
+      matchedLength = outputLength > 0 ? matchedLengths[outputLength - 1] : 0;
+    }
+  }
+  return Buffer.from(output.subarray(0, outputLength));
+}
+
+function redactProviderCredentialChunk(combined, needle, replacement, prefixTable) {
+  const replaced = replaceExactByteSequenceOnce(combined, needle, replacement);
+  const redacted = removeExactByteSequenceOccurrences(replaced, needle, prefixTable);
+  const pendingLength = findExactByteSequencePendingLength(
+    redacted,
+    needle,
+    prefixTable,
+  );
+  const emitEnd = redacted.length - pendingLength;
+  return {
+    output: Buffer.from(redacted.subarray(0, emitEnd)),
+    pending: Buffer.from(redacted.subarray(emitEnd)),
+  };
+}
+
+/**
+ * 精确替换跨 chunk 的 provider credential；EOF 的未完成前缀按敏感内容替换。
+ */
+function createProviderCredentialRedactionStream(sourceBody, secret, replacement) {
+  const needle = Buffer.from(secret, "utf8");
+  const prefixTable = buildExactByteSequencePrefixTable(needle);
+  const reader = sourceBody.getReader();
+  let pending = Buffer.alloc(0);
+  let terminalError = null;
+  const consumeTerminalPending = () => {
+    if (pending.length === 0) return Buffer.alloc(0);
+    pending = Buffer.alloc(0);
+    return replacement;
+  };
+  return new ReadableStream({
+    async pull(controller) {
+      if (terminalError) {
+        const error = terminalError;
+        terminalError = null;
+        controller.error(error);
+        return;
+      }
+      while (true) {
+        let result;
+        try {
+          result = await reader.read();
+        } catch (error) {
+          const finalChunk = consumeTerminalPending();
+          await settleUpstreamStreamReaderCancel(reader);
+          if (finalChunk.length > 0) {
+            terminalError = error;
+            controller.enqueue(finalChunk);
+            return;
+          }
+          controller.error(error);
+          return;
+        }
+        if (result.done) {
+          const finalChunk = consumeTerminalPending();
+          if (finalChunk.length > 0) controller.enqueue(finalChunk);
+          controller.close();
+          return;
+        }
+        const chunk = Buffer.from(result.value);
+        const combined = pending.length > 0
+          ? Buffer.concat([pending, chunk], pending.length + chunk.length)
+          : chunk;
+        const redacted = redactProviderCredentialChunk(
+          combined,
+          needle,
+          replacement,
+          prefixTable,
+        );
+        pending = redacted.pending;
+        if (redacted.output.length > 0) {
+          controller.enqueue(redacted.output);
+          return;
+        }
+      }
+    },
+    async cancel(reason) {
+      pending = Buffer.alloc(0);
+      terminalError = null;
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
+function redactProviderCredentialText(value, secret, replacementText) {
+  if (typeof value !== "string" || value.length === 0) return value;
+  let redacted = value.split(secret).join(replacementText);
+  while (redacted.includes(secret)) {
+    redacted = redacted.split(secret).join("");
+  }
+  return redacted;
+}
+
+/**
+ * Pool 响应在进入任何解析、观测或客户端写出前完成 credential 脱敏。
+ */
+async function redactProviderPoolUpstreamResponse(response, accountConfig) {
+  if (response.status === 206) {
+    await response.body?.cancel().catch(() => {});
+    throw createProviderPoolDispatchError(
+      "provider pool upstream partial content is unsupported",
+      "provider_pool_partial_content_unsupported",
+      502,
+    );
+  }
+  const secret = accountConfig?.credential?.api_key;
+  if (typeof secret !== "string" || secret.length === 0) return response;
+  const replacement = selectProviderCredentialRedaction(secret);
+  const headers = new Headers();
+  for (const [name, value] of response.headers.entries()) {
+    if (PROVIDER_CREDENTIAL_REDACTION_INVALIDATED_HEADERS.has(name.toLowerCase())) continue;
+    headers.append(name, redactProviderCredentialText(value, secret, replacement.text));
+  }
+  const body = response.body
+    ? createProviderCredentialRedactionStream(response.body, secret, replacement.bytes)
+    : null;
+  return new Response(body, {
+    status: response.status,
+    statusText: redactProviderCredentialText(response.statusText, secret, replacement.text),
+    headers,
+  });
+}
+
+function isProviderPoolSwitchableResponse(status, payload, upstreamPolicy) {
+  const family = classifyProviderPoolHealthFailure(status, payload, upstreamPolicy);
+  return (
+    status === 408 ||
+    status === 425 ||
+    family === "auth" ||
+    family === "http_429" ||
+    family === "model_error" ||
+    family === "capacity" ||
+    family === "http_5xx"
+  );
+}
+
 function cloneHeadersForUpstream(headers) {
   const outgoing = new Headers();
   for (const [key, value] of Object.entries(headers)) {
@@ -14640,14 +20368,15 @@ function cloneHeadersForUpstream(headers) {
   return outgoing;
 }
 
-function copyHeadersToClient(sourceHeaders, target) {
+function copyHeadersToClient(sourceHeaders, target, { stripSetCookie = false } = {}) {
   for (const [key, value] of sourceHeaders.entries()) {
     const lowerKey = key.toLowerCase();
     if (
       lowerKey === "content-length" ||
       lowerKey === "transfer-encoding" ||
       lowerKey === "content-encoding" ||
-      lowerKey === "connection"
+      lowerKey === "connection" ||
+      (stripSetCookie && lowerKey === "set-cookie")
     ) {
       continue;
     }
@@ -14691,6 +20420,27 @@ function normalizeRequestLinkLimit(value) {
   }
   const parsed = Number(normalized);
   if (!Number.isInteger(parsed)) {
+    return REQUEST_LINK_ENTRY_LIMIT;
+  }
+  return Math.min(REQUEST_LINK_ENTRY_LIMIT, Math.max(1, parsed));
+}
+
+function normalizeRequestLinkQueueOffset(value) {
+  const normalized = `${value ?? ""}`.trim();
+  if (!/^\d+$/.test(normalized)) {
+    return 0;
+  }
+  const parsed = Number(normalized);
+  return Number.isSafeInteger(parsed) ? parsed : 0;
+}
+
+function normalizeRequestLinkQueueLimit(value) {
+  const normalized = `${value ?? ""}`.trim();
+  if (!/^\d+$/.test(normalized)) {
+    return REQUEST_LINK_ENTRY_LIMIT;
+  }
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed)) {
     return REQUEST_LINK_ENTRY_LIMIT;
   }
   return Math.min(REQUEST_LINK_ENTRY_LIMIT, Math.max(1, parsed));
@@ -15058,7 +20808,7 @@ function isRequestLinkFailureAction(value) {
 }
 
 function refreshRequestLinkInterceptStatus(entry) {
-  if (entry.status === "preparing" || entry.status === "running") {
+  if (entry.status === "queued" || entry.status === "preparing" || entry.status === "running") {
     entry.intercept_status = entry.intercepted ? "intercepted" : "pending";
     return;
   }
@@ -15076,6 +20826,72 @@ function refreshRequestLinkInterceptStatus(entry) {
     return;
   }
   entry.intercept_status = entry.intercepted ? "intercepted" : "not_intercepted";
+}
+
+function buildRequestLinkProviderPoolHealthSnapshot(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return {
+    outcome: normalizeNonEmptyString(value.outcome),
+    family: normalizeNonEmptyString(value.family),
+    reason: normalizeNonEmptyString(value.reason),
+    recovery_factor_bps: Number.isSafeInteger(value.recovery_factor_bps)
+      ? value.recovery_factor_bps
+      : null,
+    effective_concurrency: Number.isSafeInteger(value.effective_concurrency)
+      ? value.effective_concurrency
+      : null,
+    ignored: value.ignored === true,
+    duplicate: value.duplicate === true,
+    provider_cooldown_activated: value.provider_cooldown_activated === true,
+    applied_probe_claims: Number.isSafeInteger(value.applied_probe_claims)
+      ? value.applied_probe_claims
+      : null,
+    recovery_advanced: Number.isSafeInteger(value.recovery_advanced)
+      ? value.recovery_advanced
+      : null,
+  };
+}
+
+function buildRequestLinkAttemptProviderPoolTelemetry(sample) {
+  const observedModels = Array.isArray(sample?.observed_models)
+    ? sample.observed_models
+        .map((value) => normalizeNonEmptyString(value))
+        .filter(Boolean)
+        .slice(0, 16)
+    : [];
+  const hasProviderPoolLease = Boolean(normalizeNonEmptyString(sample?.provider_id));
+  return {
+    provider_id: normalizeNonEmptyString(sample?.provider_id),
+    account_id: normalizeNonEmptyString(sample?.account_id),
+    route_id: normalizeNonEmptyString(sample?.route_id),
+    config_revision: Number.isSafeInteger(sample?.config_revision)
+      ? sample.config_revision
+      : null,
+    requested_model:
+      normalizeNonEmptyString(sample?.requested_model) ||
+      normalizeNonEmptyString(sample?.request_model),
+    routed_model: normalizeNonEmptyString(sample?.routed_model),
+    observed_model:
+      normalizeNonEmptyString(sample?.observed_model) || observedModels.at(-1) || null,
+    observed_models: observedModels,
+    selection_mode: normalizeNonEmptyString(sample?.selection_mode),
+    selection_reason: normalizeNonEmptyString(sample?.selection_reason),
+    switch_index: Number.isSafeInteger(sample?.switch_index) ? sample.switch_index : null,
+    health_before: buildRequestLinkProviderPoolHealthSnapshot(sample?.health_before),
+    health_after: buildRequestLinkProviderPoolHealthSnapshot(sample?.health_after),
+    half_open_probe: hasProviderPoolLease ? sample?.half_open_probe === true : null,
+    lease_acquired_at_ms: Number.isFinite(sample?.lease_acquired_at_ms)
+      ? sample.lease_acquired_at_ms
+      : null,
+    lease_released_at_ms: Number.isFinite(sample?.lease_released_at_ms)
+      ? sample.lease_released_at_ms
+      : null,
+    delivery_committed: Boolean(
+      sample?.delivery_committed ||
+      sample?.response_forwarding_started ||
+      Number.isFinite(sample?.client_headers_sent_at_ms),
+    ),
+  };
 }
 
 function buildRequestLinkAttemptFromSample(sample) {
@@ -15138,6 +20954,7 @@ function buildRequestLinkAttemptFromSample(sample) {
       normalizeNonEmptyString(sample?.upstream_model),
     system_fingerprint: normalizeNonEmptyString(sample?.system_fingerprint),
     service_tier: normalizeNonEmptyString(sample?.service_tier),
+    ...buildRequestLinkAttemptProviderPoolTelemetry(sample),
   };
 }
 
@@ -15153,6 +20970,33 @@ function appendRequestLinkAttempt(entry, attempt) {
 
 function isRequestLinkActiveEntry(entry) {
   return entry?.status === "preparing" || entry?.status === "running";
+}
+
+function isRequestLinkNonterminalEntry(entry) {
+  return entry?.status === "queued" || isRequestLinkActiveEntry(entry);
+}
+
+function isRequestLinkTerminalEntry(entry) {
+  return entry?.status === "completed" || entry?.status === "failed";
+}
+
+function pruneRequestLinkTerminalEntries(monitor) {
+  while (monitor.request_link_entries.length > REQUEST_LINK_ENTRY_LIMIT) {
+    const completedEntryIndex = monitor.request_link_entries.findIndex(
+      isRequestLinkTerminalEntry,
+    );
+    if (completedEntryIndex < 0) {
+      return;
+    }
+    const [removedEntry] = monitor.request_link_entries.splice(completedEntryIndex, 1);
+    if (
+      removedEntry?.gateway_request_id &&
+      monitor.request_link_entries_by_gateway_request_id.get(removedEntry.gateway_request_id) ===
+        removedEntry
+    ) {
+      monitor.request_link_entries_by_gateway_request_id.delete(removedEntry.gateway_request_id);
+    }
+  }
 }
 
 function recordRequestLink(
@@ -15187,6 +21031,12 @@ function recordRequestLink(
     url: sanitizedUrl,
     path: normalizeNonEmptyString(pathname),
     status: "preparing",
+    phase: "preparing",
+    queued_at: null,
+    queue_position: null,
+    queue_wait_ms: null,
+    execution_granted_at: null,
+    queue_wait_duration_ms: null,
     request_kind: null,
     model: null,
     local_config_model: null,
@@ -15225,24 +21075,7 @@ function recordRequestLink(
   if (entry.gateway_request_id) {
     monitor.request_link_entries_by_gateway_request_id.set(entry.gateway_request_id, entry);
   }
-  while (monitor.request_link_entries.length > REQUEST_LINK_ENTRY_LIMIT) {
-    const completedEntryIndex = monitor.request_link_entries.findIndex(
-      (candidate) => !isRequestLinkActiveEntry(candidate),
-    );
-    const [removedEntry] = monitor.request_link_entries.splice(
-      completedEntryIndex >= 0 ? completedEntryIndex : 0,
-      1,
-    );
-    if (removedEntry) {
-      if (
-        removedEntry.gateway_request_id &&
-        monitor.request_link_entries_by_gateway_request_id.get(removedEntry.gateway_request_id) ===
-          removedEntry
-      ) {
-        monitor.request_link_entries_by_gateway_request_id.delete(removedEntry.gateway_request_id);
-      }
-    }
-  }
+  pruneRequestLinkTerminalEntries(monitor);
   return entry;
 }
 
@@ -15274,6 +21107,89 @@ function updateRequestLinkRequestMetadata(entry, requestTracking, options = {}) 
   entry.updated_at = new Date().toISOString();
 }
 
+function markRequestLinkQueued(entry, queuedAtMs = Date.now()) {
+  if (!entry) {
+    return;
+  }
+  const normalizedQueuedAtMs = Number.isFinite(queuedAtMs) ? queuedAtMs : Date.now();
+  entry.status = "queued";
+  entry.phase = "admission_queued";
+  entry.queued_at = new Date(normalizedQueuedAtMs).toISOString();
+  entry.queue_position = null;
+  entry.queue_wait_ms = 0;
+  entry.execution_granted_at = null;
+  entry.queue_wait_duration_ms = null;
+  entry.updated_at = entry.queued_at;
+  entry._queued_at_ms = normalizedQueuedAtMs;
+  refreshRequestLinkInterceptStatus(entry);
+}
+
+function markRequestLinkExecutionGranted(entry, grantedAtMs = Date.now()) {
+  if (!entry) {
+    return;
+  }
+  const normalizedGrantedAtMs = Number.isFinite(grantedAtMs) ? grantedAtMs : Date.now();
+  if (Number.isFinite(entry._queued_at_ms)) {
+    entry.queue_wait_duration_ms = Math.max(0, normalizedGrantedAtMs - entry._queued_at_ms);
+    entry.queue_wait_ms = entry.queue_wait_duration_ms;
+  }
+  entry.status = "preparing";
+  entry.phase = "preparing";
+  entry.queue_position = null;
+  entry.execution_granted_at = new Date(normalizedGrantedAtMs).toISOString();
+  entry.updated_at = entry.execution_granted_at;
+  refreshRequestLinkInterceptStatus(entry);
+}
+
+// phase 细分物理调度状态；status 保留原有兼容语义。
+function markRequestLinkPhase(entry, phase, changedAtMs = Date.now()) {
+  if (!entry || isRequestLinkTerminalEntry(entry)) return;
+  const normalizedPhase = normalizeNonEmptyString(phase);
+  if (!normalizedPhase) return;
+  const normalizedChangedAtMs = Number.isFinite(changedAtMs) ? changedAtMs : Date.now();
+  entry.phase = normalizedPhase;
+  entry.updated_at = new Date(normalizedChangedAtMs).toISOString();
+}
+
+function syncRequestLinkAttemptProviderPoolTelemetry(requestTracking, sample) {
+  const entry = requestTracking?.request_link_entry;
+  const attemptId = normalizeNonEmptyString(sample?.attempt_id);
+  if (!entry || !attemptId) return;
+  const attempt = entry.attempts.find((candidate) => candidate.attempt_id === attemptId);
+  if (!attempt) return;
+  Object.assign(attempt, buildRequestLinkAttemptProviderPoolTelemetry(sample));
+}
+
+function finalizeQueuedRequestLink(monitor, entry, options = {}) {
+  const canFinalizeBeforeAdmission =
+    entry?.status === "queued" ||
+    (entry?.status === "preparing" && entry.attempt_count === 0);
+  if (!canFinalizeBeforeAdmission) {
+    return;
+  }
+  const finishedAtMs = Number.isFinite(options.finishedAtMs) ? options.finishedAtMs : Date.now();
+  if (Number.isFinite(entry._queued_at_ms)) {
+    entry.queue_wait_duration_ms = Math.max(0, finishedAtMs - entry._queued_at_ms);
+    entry.queue_wait_ms = entry.queue_wait_duration_ms;
+  }
+  entry.status = "failed";
+  entry.phase = "failed";
+  entry.queue_position = null;
+  entry.completed_at = new Date(finishedAtMs).toISOString();
+  entry.updated_at = entry.completed_at;
+  entry.duration_ms = Math.max(0, finishedAtMs - entry._started_at_ms);
+  entry.client_http_status = Number.isInteger(options.clientHttpStatus)
+    ? options.clientHttpStatus
+    : null;
+  entry.final_action = normalizeNonEmptyString(options.finalAction) || "gateway_error";
+  entry.failure_summary = sanitizeRequestLinkFailureSummary(options.failureSummary) || null;
+  entry.current_attempt_id = null;
+  entry.final_intercepted = false;
+  entry.final_matched_current_rule = false;
+  refreshRequestLinkInterceptStatus(entry);
+  pruneRequestLinkTerminalEntries(monitor);
+}
+
 function markRequestLinkAttemptStarted(monitor, requestTracking, sample, startedAtMs) {
   const entry = requestTracking?.request_link_entry;
   if (
@@ -15302,6 +21218,7 @@ function markRequestLinkAttemptStarted(monitor, requestTracking, sample, started
     entry.retry_count = Math.max(0, entry.attempt_count - 1);
   }
   entry.status = "running";
+  entry.phase = "running";
   entry.current_attempt_id = attemptId;
   entry.updated_at = startedAt;
   entry.output_tps = null;
@@ -15430,11 +21347,13 @@ function syncRequestLinkFromReasoningSample(monitor, sample) {
     isRequestLinkFailureAction(sample.final_action) || !clientSucceeded
       ? "failed"
       : "completed";
+  entry.phase = entry.status;
   entry.completed_at = new Date(finishedAtMs).toISOString();
   entry.duration_ms = Math.max(0, finishedAtMs - entry._started_at_ms);
   entry.current_attempt_id = null;
   entry.failure_summary = sanitizeRequestLinkFailureSummary(sample.failure_summary);
   refreshRequestLinkInterceptStatus(entry);
+  pruneRequestLinkTerminalEntries(monitor);
 }
 
 function buildRequestLinkSummary(entry) {
@@ -15452,6 +21371,12 @@ function buildRequestLinkSummary(entry) {
     url: entry.url,
     path: entry.path,
     status: entry.status,
+    phase: entry.phase,
+    queued_at: entry.queued_at,
+    queue_position: entry.queue_position,
+    queue_wait_ms: entry.queue_wait_ms,
+    execution_granted_at: entry.execution_granted_at,
+    queue_wait_duration_ms: entry.queue_wait_duration_ms,
     request_kind: entry.request_kind,
     model: entry.model,
     local_config_model: entry.local_config_model,
@@ -15480,7 +21405,8 @@ function buildRequestLinkSummary(entry) {
   };
 }
 
-function buildRequestLinkDetail(entry) {
+function buildRequestLinkDetail(entry, runtime = null) {
+  refreshQueuedRequestLinkMetadata(runtime);
   return {
     ...buildRequestLinkSummary(entry),
     request_content: cloneRequestLinkContentPreview(entry._request_content),
@@ -15493,25 +21419,325 @@ function buildRequestLinkDetail(entry) {
   };
 }
 
-function buildRequestLinksSnapshot(monitor, requestedLimit = null) {
+function buildQueuedRequestLinkSummary(entry, queuePosition, nowMs = Date.now()) {
+  const summary = buildRequestLinkSummary(entry);
+  const queuedAtMs = Number.isFinite(entry?._queued_at_ms) ? entry._queued_at_ms : nowMs;
+  summary.queue_position = queuePosition;
+  summary.queue_wait_ms = Math.max(0, nowMs - queuedAtMs);
+  return summary;
+}
+
+// 排队位置与等待时长只在当前进程内有效，每次管理快照按 FIFO waiter 实时投影。
+function refreshQueuedRequestLinkMetadata(runtime, nowMs = Date.now()) {
+  const waiters = runtime?.requestConcurrency?.waiters;
+  if (!Array.isArray(waiters)) {
+    return;
+  }
+  for (const [index, ticket] of waiters.entries()) {
+    const entry = ticket?.requestTracking?.request_link_entry;
+    if (!entry || entry.status !== "queued") {
+      continue;
+    }
+    const queuedAtMs = Number.isFinite(entry._queued_at_ms)
+      ? entry._queued_at_ms
+      : Number.isFinite(ticket?.queued_at_ms)
+        ? ticket.queued_at_ms
+        : nowMs;
+    entry.queue_position = index + 1;
+    entry.queue_wait_ms = Math.max(0, nowMs - queuedAtMs);
+  }
+}
+
+function buildRequestLinksSnapshot(runtime, requestedLimit = null, queueOptions = {}) {
+  const snapshotNowMs = Date.now();
+  refreshQueuedRequestLinkMetadata(runtime, snapshotNowMs);
+  const monitor = runtime.monitor;
   const limit = normalizeRequestLinkLimit(requestedLimit);
   const activeEntries = monitor.request_link_entries.filter(isRequestLinkActiveEntry);
   const selectedActiveEntries = activeEntries.slice(-limit);
   const remainingLimit = limit - selectedActiveEntries.length;
   const selectedCompletedEntries = remainingLimit > 0
     ? monitor.request_link_entries
-        .filter((entry) => !isRequestLinkActiveEntry(entry))
+        .filter(isRequestLinkTerminalEntry)
         .slice(-remainingLimit)
     : [];
   const selectedEntries = [...selectedActiveEntries, ...selectedCompletedEntries]
     .sort((left, right) => left.seq - right.seq);
+  const queueOffset = normalizeRequestLinkQueueOffset(queueOptions.queueOffset);
+  const queueLimit = normalizeRequestLinkQueueLimit(queueOptions.queueLimit);
+  const queueTickets = Array.isArray(runtime.requestConcurrency?.waiters)
+    ? runtime.requestConcurrency.waiters
+    : [];
+  const queuedEntries = queueTickets
+    .map((ticket) => ticket?.requestTracking?.request_link_entry)
+    .filter((entry) => entry?.status === "queued");
+  const queueOmittedBefore = Math.min(queueOffset, queuedEntries.length);
+  const queuedPage = queuedEntries.slice(queueOffset, queueOffset + queueLimit);
+  const queueOmittedAfter = Math.max(
+    0,
+    queuedEntries.length - queueOmittedBefore - queuedPage.length,
+  );
+  const configuredLimit = normalizeMaxConcurrentRequests(
+    runtime.config?.max_concurrent_requests,
+    DEFAULT_CONFIG.max_concurrent_requests,
+  );
   return {
     total_entries: monitor.request_link_entries.length,
     latest_seq: monitor.next_request_link_seq - 1,
     limit,
     max_limit: REQUEST_LINK_ENTRY_LIMIT,
+    active_count: Number.isSafeInteger(runtime.requestConcurrency?.active_count)
+      ? runtime.requestConcurrency.active_count
+      : activeEntries.length,
+    active_omitted_count: Math.max(0, activeEntries.length - selectedActiveEntries.length),
+    queued_count: queuedEntries.length,
+    concurrency_limit_enabled:
+      runtime.config?.max_concurrent_requests_enabled === true,
+    concurrency_limit: configuredLimit,
+    queued_entries: queuedPage.map((entry, index) =>
+      buildQueuedRequestLinkSummary(entry, queueOffset + index + 1, snapshotNowMs),
+    ),
+    queue_offset: queueOffset,
+    queue_limit: queueLimit,
+    queue_omitted_before: queueOmittedBefore,
+    queue_omitted_after: queueOmittedAfter,
     entries: selectedEntries.map(buildRequestLinkSummary),
   };
+}
+
+function createRequestConcurrencyState() {
+  return {
+    active_count: 0,
+    waiters: [],
+    next_ticket_id: 1,
+    draining: false,
+    shutting_down: false,
+  };
+}
+
+function getRequestConcurrencyState(runtime) {
+  if (!runtime.requestConcurrency) {
+    runtime.requestConcurrency = createRequestConcurrencyState();
+  }
+  return runtime.requestConcurrency;
+}
+
+function isQueuedProxyClientDisconnected(ticket) {
+  return Boolean(
+    ticket?.requestTracking?.client_disconnect_signal?.aborted ||
+      ticket?.req?.aborted ||
+      ticket?.res?.destroyed,
+  );
+}
+
+function finalizeQueuedProxyAdmission(runtime, requestTracking, res, reason) {
+  const queueFull = reason === "gateway_queue_full";
+  const clientDisconnected =
+    reason === "client_disconnected" ||
+    requestTracking?.client_disconnect_signal?.aborted ||
+    requestTracking?.req?.aborted ||
+    res?.destroyed;
+  const finalAction = clientDisconnected
+    ? "client_disconnected"
+    : queueFull
+      ? "gateway_queue_full"
+      : "gateway_shutting_down";
+  const clientHttpStatus = clientDisconnected ? null : 503;
+  finalizeQueuedRequestLink(runtime.monitor, requestTracking?.request_link_entry, {
+    finalAction,
+    clientHttpStatus,
+    failureSummary: {
+      type: clientDisconnected ? "client_disconnected" : "codex_retry_gateway_error",
+      code: finalAction,
+    },
+  });
+  setRequestTrackingOutcome(requestTracking, finalAction);
+  if (clientDisconnected || !res || res.writableEnded) {
+    return;
+  }
+  if (res.headersSent) {
+    res.socket?.destroy();
+    return;
+  }
+  res.writeHead(503, {
+    "content-type": "application/json; charset=utf-8",
+    connection: "close",
+  });
+  res.end(JSON.stringify({
+    error: {
+      message: queueFull
+        ? "gateway admission queue is full"
+        : "gateway is shutting down",
+      type: "codex_retry_gateway_error",
+      code: finalAction,
+    },
+  }));
+}
+
+function removeQueuedProxyWaiter(state, ticket) {
+  const index = state.waiters.indexOf(ticket);
+  if (index >= 0) {
+    state.waiters.splice(index, 1);
+  }
+  if (ticket?.abortListener) {
+    ticket.requestTracking?.client_disconnect_signal?.removeEventListener(
+      "abort",
+      ticket.abortListener,
+    );
+    ticket.abortListener = null;
+  }
+}
+
+function settleQueuedProxyWaiter(runtime, ticket, reason, options = {}) {
+  if (!ticket || ticket.settled) {
+    return false;
+  }
+  ticket.settled = true;
+  const state = getRequestConcurrencyState(runtime);
+  removeQueuedProxyWaiter(state, ticket);
+  finalizeQueuedProxyAdmission(runtime, ticket.requestTracking, ticket.res, reason);
+  ticket.resolve(null);
+  if (options.drain !== false) {
+    drainProxyExecutionQueue(runtime);
+  }
+  return true;
+}
+
+function grantQueuedProxyExecutionSlot(runtime, ticket) {
+  const state = getRequestConcurrencyState(runtime);
+  if (!ticket || ticket.settled) {
+    return null;
+  }
+  ticket.settled = true;
+  removeQueuedProxyWaiter(state, ticket);
+  const lease = { released: false };
+  state.active_count += 1;
+  markRequestLinkExecutionGranted(ticket.requestTracking?.request_link_entry);
+  ticket.resolve(lease);
+  return lease;
+}
+
+function grantProxyExecutionSlot(runtime) {
+  const state = getRequestConcurrencyState(runtime);
+  const lease = { released: false };
+  state.active_count += 1;
+  return lease;
+}
+
+function drainProxyExecutionQueue(runtime) {
+  const state = getRequestConcurrencyState(runtime);
+  if (state.draining) {
+    return;
+  }
+  state.draining = true;
+  try {
+    while (state.waiters.length > 0) {
+      const ticket = state.waiters[0];
+      if (isQueuedProxyClientDisconnected(ticket)) {
+        settleQueuedProxyWaiter(runtime, ticket, "client_disconnected", { drain: false });
+        continue;
+      }
+      if (state.shutting_down || runtime.shutting_down) {
+        settleQueuedProxyWaiter(runtime, ticket, "gateway_shutting_down", { drain: false });
+        continue;
+      }
+      if (runtime.config?.max_concurrent_requests_enabled !== true) {
+        grantQueuedProxyExecutionSlot(runtime, ticket);
+        continue;
+      }
+      const limit = normalizeMaxConcurrentRequests(
+        runtime.config?.max_concurrent_requests,
+        DEFAULT_CONFIG.max_concurrent_requests,
+      );
+      if (state.active_count >= limit) {
+        return;
+      }
+      grantQueuedProxyExecutionSlot(runtime, ticket);
+    }
+  } finally {
+    state.draining = false;
+  }
+}
+
+async function acquireProxyExecutionSlot(runtime, requestTracking, req, res) {
+  const state = getRequestConcurrencyState(runtime);
+  if (state.shutting_down || runtime.shutting_down) {
+    finalizeQueuedProxyAdmission(runtime, requestTracking, res, "gateway_shutting_down");
+    return null;
+  }
+  if (isQueuedProxyClientDisconnected({ requestTracking, req, res })) {
+    finalizeQueuedProxyAdmission(runtime, requestTracking, res, "client_disconnected");
+    return null;
+  }
+  if (runtime.config?.max_concurrent_requests_enabled !== true) {
+    // 关闭限制时先同步放行旧 waiter，保证它们不会被后续直通请求跨越。
+    drainProxyExecutionQueue(runtime);
+    return grantProxyExecutionSlot(runtime);
+  }
+  const limit = normalizeMaxConcurrentRequests(
+    runtime.config?.max_concurrent_requests,
+    DEFAULT_CONFIG.max_concurrent_requests,
+  );
+  if (state.waiters.length === 0 && state.active_count < limit) {
+    return grantProxyExecutionSlot(runtime);
+  }
+  const queueLimit = normalizeProviderPoolInteger(
+    runtime.config?.provider_pool?.max_queued_requests,
+    PROVIDER_POOL_MAX_QUEUED_REQUESTS,
+    1,
+    PROVIDER_POOL_MAX_QUEUED_REQUESTS,
+    "provider_pool.max_queued_requests",
+  );
+  if (state.waiters.length >= queueLimit) {
+    // 此处仍在读取请求体之前，拒绝不会创建 attempt 或触碰上游。
+    finalizeQueuedProxyAdmission(runtime, requestTracking, res, "gateway_queue_full");
+    return null;
+  }
+  const queuedAtMs = Date.now();
+  markRequestLinkQueued(requestTracking?.request_link_entry, queuedAtMs);
+  return new Promise((resolve) => {
+    const ticket = {
+      id: state.next_ticket_id,
+      requestTracking,
+      req,
+      res,
+      queued_at_ms: queuedAtMs,
+      resolve,
+      settled: false,
+      abortListener: null,
+    };
+    state.next_ticket_id += 1;
+    ticket.abortListener = () => {
+      settleQueuedProxyWaiter(runtime, ticket, "client_disconnected");
+    };
+    requestTracking?.client_disconnect_signal?.addEventListener("abort", ticket.abortListener, {
+      once: true,
+    });
+    state.waiters.push(ticket);
+    if (isQueuedProxyClientDisconnected(ticket)) {
+      settleQueuedProxyWaiter(runtime, ticket, "client_disconnected");
+      return;
+    }
+    drainProxyExecutionQueue(runtime);
+  });
+}
+
+function releaseProxyExecutionSlot(runtime, lease) {
+  if (!lease || lease.released) {
+    return;
+  }
+  lease.released = true;
+  const state = getRequestConcurrencyState(runtime);
+  state.active_count = Math.max(0, state.active_count - 1);
+  drainProxyExecutionQueue(runtime);
+}
+
+function rejectQueuedProxyRequests(runtime) {
+  const state = getRequestConcurrencyState(runtime);
+  state.shutting_down = true;
+  for (const ticket of [...state.waiters]) {
+    settleQueuedProxyWaiter(runtime, ticket, "gateway_shutting_down", { drain: false });
+  }
 }
 
 function normalizeInterceptErrorText(value, maxLength, options = {}) {
@@ -15637,6 +21863,22 @@ function replaceInterceptErrorStoreRecords(store, records) {
   );
 }
 
+function measureInterceptErrorRecordBytes(record) {
+  try {
+    return Buffer.byteLength(JSON.stringify(record), "utf8");
+  } catch {
+    return 0;
+  }
+}
+
+function refreshInterceptErrorStoreMemoryBytes(store) {
+  store.memory_bytes = store.records.reduce(
+    (total, record) => total + measureInterceptErrorRecordBytes(record),
+    0,
+  );
+  return store.memory_bytes;
+}
+
 function pruneInterceptErrorStore(store, nowMs = Date.now()) {
   const cutoffMs = nowMs - INTERCEPT_ERROR_RETENTION_DAYS * 24 * 60 * 60 * 1000;
   const latestAllowedMs = nowMs + INTERCEPT_ERROR_FUTURE_SKEW_MS;
@@ -15663,6 +21905,27 @@ function pruneInterceptErrorStore(store, nowMs = Date.now()) {
   const removedCount = Math.max(0, store.records.length - retained.length);
   replaceInterceptErrorStoreRecords(store, retained);
   store.pruned_records += removedCount;
+  return removedCount;
+}
+
+function enforceInterceptErrorMemoryLimit(runtime) {
+  const store = runtime.interceptErrors;
+  const limits = getInterceptErrorPersistenceLimits(runtime);
+  const maxBytes = Math.max(256 * 1024, Number(limits.memory_limit_bytes) || 0);
+  let currentBytes = refreshInterceptErrorStoreMemoryBytes(store);
+  let removedCount = 0;
+  while (store.records.length > 0 && currentBytes > maxBytes) {
+    const removedRecord = store.records.pop();
+    removedCount += 1;
+    currentBytes = Math.max(0, currentBytes - measureInterceptErrorRecordBytes(removedRecord));
+  }
+  if (removedCount > 0) {
+    replaceInterceptErrorStoreRecords(store, store.records);
+    store.pruned_records += removedCount;
+    store.memory_limited_records += removedCount;
+    logInterceptErrorStoreWarning(runtime, "memory_limit", { code: "records_trimmed" });
+  }
+  store.memory_bytes = currentBytes;
   return removedCount;
 }
 
@@ -15700,7 +21963,7 @@ async function publishInterceptErrorStoreSnapshot(runtime, generation) {
     if (
       Number.isSafeInteger(testDelayMs) &&
       testDelayMs > 0 &&
-      testDelayMs <= INTERCEPT_ERROR_TEST_MAX_WRITE_DELAY_MS
+      testDelayMs <= INTERCEPT_ERROR_TEST_MAX_DELAY_MS
     ) {
       await new Promise((resolve) => setTimeout(resolve, testDelayMs));
     }
@@ -15711,6 +21974,9 @@ async function publishInterceptErrorStoreSnapshot(runtime, generation) {
     store.persisted_generation = Math.max(store.persisted_generation, generation);
     store.last_persisted_at = payload.updated_at;
     store.degraded = false;
+    store.pending_record_count = 0;
+    store.pending_byte_count = 0;
+    store.retry_delay_ms = 0;
   } finally {
     try {
       await rm(tempPath, { force: true });
@@ -15720,11 +21986,34 @@ async function publishInterceptErrorStoreSnapshot(runtime, generation) {
   }
 }
 
-function scheduleInterceptErrorStorePersist(runtime) {
+function scheduleInterceptErrorStorePersist(runtime, { force = false } = {}) {
   const store = runtime.interceptErrors;
   store.write_requested = true;
+  if (!isInterceptErrorPersistenceEnabled(runtime)) {
+    return store.write_queue;
+  }
+  // 写失败后的退避窗口内，新的错误只保留在内存，不能绕过退避立即重试。
+  if (store.retry_timer) {
+    return store.write_queue;
+  }
+  const limits = getInterceptErrorPersistenceLimits(runtime);
+  const shouldFlushNow = force ||
+    store.pending_record_count >= limits.flush_record_threshold ||
+    store.pending_byte_count >= limits.flush_byte_threshold;
   if (store.write_scheduled) {
-    return;
+    return store.write_queue;
+  }
+  if (shouldFlushNow && store.write_timer) {
+    clearTimeout(store.write_timer);
+    store.write_timer = null;
+  }
+  if (!shouldFlushNow && !store.write_timer) {
+    store.write_timer = setTimeout(() => {
+      store.write_timer = null;
+      scheduleInterceptErrorStorePersist(runtime);
+    }, limits.flush_max_delay_ms);
+    store.write_timer.unref?.();
+    return store.write_queue;
   }
   store.write_scheduled = true;
   store.write_queue = store.write_queue
@@ -15735,8 +22024,22 @@ function scheduleInterceptErrorStorePersist(runtime) {
         const generation = store.generation;
         try {
           await publishInterceptErrorStoreSnapshot(runtime, generation);
+          store.retry_delay_ms = 0;
         } catch (error) {
           logInterceptErrorStoreWarning(runtime, "write", error);
+          store.write_requested = true;
+          store.retry_delay_ms = Math.min(
+            Math.max(500, store.retry_delay_ms ? store.retry_delay_ms * 2 : 500),
+            30 * 1000,
+          );
+          store.retry_timer = setTimeout(() => {
+            store.retry_timer = null;
+            if (runtime.shutting_down) {
+              return;
+            }
+            scheduleInterceptErrorStorePersist(runtime);
+          }, store.retry_delay_ms);
+          store.retry_timer.unref?.();
           return;
         }
         if (store.generation > generation) {
@@ -15746,20 +22049,132 @@ function scheduleInterceptErrorStorePersist(runtime) {
     })
     .finally(() => {
       store.write_scheduled = false;
-      if (store.write_requested) {
+      if (store.write_requested && !store.retry_timer) {
         scheduleInterceptErrorStorePersist(runtime);
       }
     });
+  return store.write_queue;
+}
+
+async function flushObservabilityBeforeShutdown(runtime, timeoutMs = OBSERVABILITY_SHUTDOWN_FLUSH_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  const flushLogger = runtime?.logger?.flush;
+  const waitForPending = async (pending) => {
+    const remainingMs = Math.max(1, deadline - Date.now());
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise((resolve) => setTimeout(resolve, remainingMs)),
+    ]);
+  };
+  if (!runtime || !shouldPersistObservability(runtime)) {
+    if (typeof flushLogger === "function") {
+      await waitForPending([Promise.resolve(flushLogger()).catch(() => {})]);
+    }
+    return;
+  }
+  const state = runtime.reasoningBehavior;
+  for (const timer of state.flush_timers.values()) {
+    clearTimeout(timer);
+  }
+  state.flush_timers.clear();
+  for (const timer of state.flush_retry_timers.values()) {
+    clearTimeout(timer);
+  }
+  state.flush_retry_timers.clear();
+
+  const interceptStore = runtime.interceptErrors;
+  const analyticsFlushes = [];
+  for (const dateKey of state.daily_buffers.keys()) {
+    analyticsFlushes.push(enqueueReasoningBehaviorFlush(runtime, dateKey, { ignoreRetry: true }));
+  }
+  if (interceptStore.write_timer) {
+    clearTimeout(interceptStore.write_timer);
+    interceptStore.write_timer = null;
+  }
+  if (interceptStore.retry_timer) {
+    clearTimeout(interceptStore.retry_timer);
+    interceptStore.retry_timer = null;
+  }
+  if (
+    interceptStore.generation > interceptStore.persisted_generation ||
+    interceptStore.pending_record_count > 0 ||
+    interceptStore.write_requested
+  ) {
+    scheduleInterceptErrorStorePersist(runtime, { force: true });
+  }
+  // 关闭窗口内每个待写批次只尝试一次；持续 I/O 故障不能退化为紧密重试。
+  await waitForPending([
+    ...analyticsFlushes,
+    ...state.daily_write_queues.values(),
+    interceptStore.write_queue,
+    typeof flushLogger === "function"
+      ? Promise.resolve(flushLogger()).catch(() => {})
+      : Promise.resolve(),
+  ]);
+}
+
+function requestGatewayShutdown(runtime, exitCode = 0) {
+  if (runtime.shutdown_promise) {
+    return runtime.shutdown_promise;
+  }
+  runtime.shutting_down = true;
+  retireProviderPoolRuntime(runtime.providerPoolRuntime, "gateway_shutting_down");
+  if (runtime.providerPoolHealthTimer) {
+    clearTimeout(runtime.providerPoolHealthTimer);
+    runtime.providerPoolHealthTimer = null;
+  }
+  if (runtime.providerPoolAffinityTimer) {
+    clearTimeout(runtime.providerPoolAffinityTimer);
+    runtime.providerPoolAffinityTimer = null;
+  }
+  rejectQueuedProxyRequests(runtime);
+  clearActiveProbeSchedule(runtime);
+  runtime.shutdown_promise = (async () => {
+    const deadline = Date.now() + OBSERVABILITY_SHUTDOWN_FLUSH_TIMEOUT_MS;
+    // 先等待已进入 gateway 的请求完成。若先调用 server.close()，半上传请求体可能被底层
+    // 连接关闭打断，导致最后一个样本无法收口和刷盘。
+    await waitForInflightRequestsToSettle(runtime, deadline);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs > 0) {
+      await flushObservabilityBeforeShutdown(runtime, remainingMs);
+    }
+    const serverClosed = runtime.server?.listening
+      ? new Promise((resolve) => runtime.server.close(resolve))
+      : Promise.resolve();
+    // 监听关闭只做 best effort，避免空闲 keep-alive 连接超过总关机预算。
+    if (Date.now() < deadline) {
+      await Promise.race([
+        serverClosed,
+        new Promise((resolve) => setTimeout(resolve, Math.max(1, deadline - Date.now()))),
+      ]);
+    }
+  })()
+    .catch((error) => {
+      try {
+        runtime.logger(`[shutdown-warning] code=flush_failed message=${error?.message || error}`);
+      } catch {
+        // 退出路径不能因日志故障卡住。
+      }
+    })
+    .finally(() => {
+      process.exit(exitCode);
+    });
+  return runtime.shutdown_promise;
 }
 
 function pruneAndPersistInterceptErrorStore(runtime, nowMs = Date.now()) {
   const removedCount = pruneInterceptErrorStore(runtime.interceptErrors, nowMs);
-  if (removedCount <= 0) {
+  const memoryRemovedCount = enforceInterceptErrorMemoryLimit(runtime);
+  if (removedCount <= 0 && memoryRemovedCount <= 0) {
     return 0;
   }
   runtime.interceptErrors.generation += 1;
-  scheduleInterceptErrorStorePersist(runtime);
-  return removedCount;
+  runtime.interceptErrors.pending_record_count += Math.max(
+    1,
+    getInterceptErrorPersistenceLimits(runtime).flush_record_threshold,
+  );
+  scheduleInterceptErrorStorePersist(runtime, { force: true });
+  return removedCount + memoryRemovedCount;
 }
 
 async function readBoundedInterceptErrorStoreSnapshot(snapshotPath) {
@@ -15803,17 +22218,32 @@ async function readBoundedInterceptErrorStoreSnapshot(snapshotPath) {
   }
 }
 
-async function loadInterceptErrorStore(runtime) {
+async function loadInterceptErrorStore(runtime, { preserveInMemory = false } = {}) {
   const store = runtime.interceptErrors;
+  if (!isInterceptErrorPersistenceEnabled(runtime)) {
+    store.persistence_enabled = false;
+    return { status: "disabled" };
+  }
+  store.persistence_enabled = true;
+  // 仅用于隔离测试，将 audit 切换期间的异步读盘窗口稳定化。
+  const testReadDelayText = `${process.env.CODEX_RETRY_GATEWAY_TEST_INTERCEPT_READ_DELAY_MS || ""}`;
+  const testReadDelayMs = /^\d+$/.test(testReadDelayText) ? Number(testReadDelayText) : 0;
+  if (
+    Number.isSafeInteger(testReadDelayMs) &&
+    testReadDelayMs > 0 &&
+    testReadDelayMs <= INTERCEPT_ERROR_TEST_MAX_DELAY_MS
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, testReadDelayMs));
+  }
   let rawText;
   try {
     rawText = await readBoundedInterceptErrorStoreSnapshot(runtime.paths.interceptErrorsPath);
   } catch (error) {
     if (error?.code === "ENOENT") {
-      return;
+      return { status: "missing" };
     }
     logInterceptErrorStoreWarning(runtime, "read", error);
-    return;
+    return { status: "read_failed" };
   }
 
   let payload;
@@ -15821,7 +22251,7 @@ async function loadInterceptErrorStore(runtime) {
     payload = JSON.parse(rawText);
   } catch (error) {
     logInterceptErrorStoreWarning(runtime, "decode", error);
-    return;
+    return { status: "decode_failed" };
   }
   if (
     payload?.schema_version !== INTERCEPT_ERROR_SCHEMA_VERSION ||
@@ -15830,26 +22260,151 @@ async function loadInterceptErrorStore(runtime) {
     const schemaError = new Error("unsupported intercept error schema");
     schemaError.code = "unsupported_schema";
     logInterceptErrorStoreWarning(runtime, "schema", schemaError);
-    return;
+    return { status: "schema_failed" };
   }
   if (payload.records.length > INTERCEPT_ERROR_MAX_LOADED_RECORDS) {
     const recordLimitError = new Error("intercept error snapshot has too many records");
     recordLimitError.code = "record_limit_exceeded";
     logInterceptErrorStoreWarning(runtime, "schema", recordLimitError);
-    return;
+    return { status: "schema_failed" };
   }
 
   const normalizedRecords = payload.records
     .map(normalizeInterceptErrorRecord)
     .filter(Boolean);
   store.pruned_records += payload.records.length - normalizedRecords.length;
-  replaceInterceptErrorStoreRecords(store, normalizedRecords);
+  // 读盘期间 gateway 仍可处理新请求；在 await 之后取当前内存，避免旧快照覆盖切换中的记录。
+  const currentInMemoryRecords = preserveInMemory ? store.records.slice() : [];
+  const mergedRecords = preserveInMemory
+    ? [...new Map([
+        ...normalizedRecords.map((record) => [record.attempt_id, record]),
+        ...currentInMemoryRecords.map((record) => [record.attempt_id, record]),
+      ]).values()]
+    : normalizedRecords;
+  replaceInterceptErrorStoreRecords(store, mergedRecords);
   const removedCount = pruneInterceptErrorStore(store);
+  const memoryRemovedCount = enforceInterceptErrorMemoryLimit(runtime);
   store.last_persisted_at = normalizeInterceptErrorIsoTime(payload.updated_at);
   store.degraded = false;
-  if (removedCount > 0 || normalizedRecords.length !== payload.records.length) {
+  if (
+    removedCount > 0 ||
+    memoryRemovedCount > 0 ||
+    normalizedRecords.length !== payload.records.length ||
+    currentInMemoryRecords.length > 0
+  ) {
     store.generation += 1;
-    scheduleInterceptErrorStorePersist(runtime);
+    store.pending_record_count = Math.max(
+      store.pending_record_count,
+      getInterceptErrorPersistenceLimits(runtime).flush_record_threshold,
+    );
+    scheduleInterceptErrorStorePersist(runtime, { force: true });
+  }
+  return { status: "loaded" };
+}
+
+function clearReasoningBehaviorFlushTimers(runtime, { includeRetries = false } = {}) {
+  const state = runtime.reasoningBehavior;
+  for (const timer of state.flush_timers.values()) {
+    clearTimeout(timer);
+  }
+  state.flush_timers.clear();
+  if (!includeRetries) {
+    return;
+  }
+  for (const timer of state.flush_retry_timers.values()) {
+    clearTimeout(timer);
+  }
+  state.flush_retry_timers.clear();
+  state.flush_retry_delays.clear();
+}
+
+function clearInterceptErrorPersistTimers(store, { includeRetry = false } = {}) {
+  if (store.write_timer) {
+    clearTimeout(store.write_timer);
+    store.write_timer = null;
+  }
+  if (!includeRetry || !store.retry_timer) {
+    return;
+  }
+  clearTimeout(store.retry_timer);
+  store.retry_timer = null;
+  store.retry_delay_ms = 0;
+}
+
+/**
+ * 配置保存后只调整观测子系统；请求转发与已有写入队列保持原有生命周期。
+ */
+async function applyObservabilityConfigUpdate(runtime, previousConfig) {
+  const previousObservability = normalizeObservabilityConfig(previousConfig?.observability);
+  const nextObservability = normalizeObservabilityConfig(runtime.config?.observability);
+  const wasAudit = previousObservability.persistence_mode === "audit";
+  const isAudit = nextObservability.persistence_mode === "audit";
+  runtime.logger?.updateOptions?.(nextObservability.logs);
+
+  const reasoningState = runtime.reasoningBehavior;
+  clearReasoningBehaviorFlushTimers(runtime, { includeRetries: !isAudit });
+  enforceReasoningBehaviorCacheMemoryLimit(runtime);
+  const interceptStore = runtime.interceptErrors;
+  clearInterceptErrorPersistTimers(interceptStore, { includeRetry: !isAudit });
+
+  if (!isAudit) {
+    // 只停止后续落盘，既有 analytics / 错误历史文件由用户自行决定是否保留。
+    // 但新的内存上限必须立即作用于已经积压的轻量数据，不能等下一条请求才收敛。
+    const droppedAnalyticsCount = reasoningState.buffered_bytes_total >
+      nextObservability.analytics.memory_limit_bytes
+      ? discardOldestBufferedReasoningSamples(
+          runtime,
+          nextObservability.analytics.memory_limit_bytes,
+        )
+      : 0;
+    if (droppedAnalyticsCount > 0) {
+      logReasoningBehaviorMemoryWarning(runtime, "memory_limit_reached_after_config_update");
+    }
+    enforceInterceptErrorMemoryLimit(runtime);
+    interceptStore.persistence_enabled = false;
+    interceptStore.write_requested = false;
+    return;
+  }
+
+  interceptStore.persistence_enabled = true;
+  if (!wasAudit) {
+    // 切换到审计模式时，先合并已有快照，避免内存错误记录覆盖历史审计数据。
+    await loadInterceptErrorStore(runtime, { preserveInMemory: true });
+  }
+
+  const beforeInterceptMemoryLimit = interceptStore.records.length;
+  const memoryRemovedCount = enforceInterceptErrorMemoryLimit(runtime);
+  if (memoryRemovedCount > 0 || interceptStore.records.length !== beforeInterceptMemoryLimit) {
+    interceptStore.generation += 1;
+    interceptStore.pending_record_count = Math.max(
+      interceptStore.pending_record_count,
+      nextObservability.intercept_errors.flush_record_threshold,
+    );
+  }
+
+  const dateKeys = [...reasoningState.daily_buffers.keys()];
+  if (reasoningState.buffered_bytes_total > nextObservability.analytics.memory_limit_bytes) {
+    // 审计模式下先将旧内存批次交给串行写队列，只有写失败回流后才按内存上限裁剪。
+    for (const dateKey of dateKeys) {
+      enqueueReasoningBehaviorFlush(runtime, dateKey);
+    }
+    logReasoningBehaviorMemoryWarning(runtime, "flush_forced_by_config_memory_limit");
+  } else {
+    for (const dateKey of dateKeys) {
+      scheduleReasoningBehaviorFlush(runtime, dateKey);
+    }
+  }
+
+  if (
+    interceptStore.generation > interceptStore.persisted_generation ||
+    interceptStore.pending_record_count > 0 ||
+    interceptStore.write_requested
+  ) {
+    // 从纯内存切换过来的记录应尽快进入审计队列；原 audit 重试则仍尊重退避计时。
+    const persistTask = scheduleInterceptErrorStorePersist(runtime, { force: !wasAudit });
+    if (!wasAudit) {
+      await persistTask;
+    }
   }
 }
 
@@ -15975,7 +22530,10 @@ function recordInterceptErrorSample(runtime, sample) {
       return;
     }
     pruneInterceptErrorStore(store);
+    enforceInterceptErrorMemoryLimit(runtime);
     store.generation += 1;
+    store.pending_record_count += 1;
+    store.pending_byte_count += measureInterceptErrorRecordBytes(record || sample);
     scheduleInterceptErrorStorePersist(runtime);
   } catch (error) {
     logInterceptErrorStoreWarning(runtime, "record", error);
@@ -16057,8 +22615,13 @@ function buildInterceptErrorsSnapshot(store, options = {}) {
     total_groups: allGroups.length,
     returned_groups: groups.length,
     omitted_groups: Math.max(0, allGroups.length - groups.length),
-    persistence_status: store.degraded ? "degraded" : "ready",
-    pending_write: store.persisted_generation < store.generation,
+    persistence_status: store.persistence_enabled === false
+      ? "disabled"
+      : store.degraded
+        ? "degraded"
+        : "ready",
+    pending_write:
+      store.persistence_enabled !== false && store.persisted_generation < store.generation,
     last_persisted_at: store.last_persisted_at,
     last_error_at: store.last_error_at,
     groups,
@@ -16171,6 +22734,24 @@ function isRetryableUpstreamFetchError(error) {
     return false;
   }
   return error instanceof TypeError && error.message === "fetch failed";
+}
+
+const UPSTREAM_STREAM_CANCEL_CLEANUP_TIMEOUT_MS = 1000;
+
+/** 等待 reader cancel 完成或到达有界 cleanup 点，避免提前归还 physical lease。 */
+async function settleUpstreamStreamReaderCancel(reader) {
+  if (!reader?.cancel) return;
+  let timeout = null;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => reader.cancel()).catch(() => {}),
+      new Promise((resolve) => {
+        timeout = setTimeout(resolve, UPSTREAM_STREAM_CANCEL_CLEANUP_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 }
 
 function isResponsesPath(pathname) {
@@ -16516,6 +23097,61 @@ function inspectSseChunk(state, chunk) {
   };
 }
 
+/**
+ * bypass 响应仍按原合同完整转发，但 affinity discovery 只检查有界前缀。
+ */
+async function readProviderPoolAffinityBypassStream(
+  upstreamResponse,
+  { discoveryEnabled, isStateNotFoundPayload },
+) {
+  const reader = upstreamResponse.body.getReader();
+  const chunks = [];
+  const inspectionState = createSseInspectionState(true);
+  let totalBytes = 0;
+  let discoveryOpen = Boolean(discoveryEnabled);
+  let stateNotFoundPayload = null;
+
+  const inspectPayloads = (payloads) => {
+    if (!discoveryOpen || typeof isStateNotFoundPayload !== "function") return false;
+    for (const payload of payloads) {
+      if (!isStateNotFoundPayload(payload)) continue;
+      stateNotFoundPayload = payload;
+      return true;
+    }
+    return false;
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        inspectPayloads(flushSsePayloads(inspectionState, { endOfStream: true }));
+        break;
+      }
+      const chunk = Buffer.from(value);
+      chunks.push(chunk);
+      totalBytes += chunk.length;
+      if (discoveryOpen && totalBytes > PRE_PROGRESS_BUFFER_LIMIT_BYTES) {
+        discoveryOpen = false;
+      }
+      const payloads = parseSsePayloads(inspectionState, chunk);
+      if (inspectPayloads(payloads)) {
+        await settleUpstreamStreamReaderCancel(reader);
+        break;
+      }
+    }
+  } catch (error) {
+    await settleUpstreamStreamReaderCancel(reader);
+    throw error;
+  }
+
+  return {
+    body: Buffer.concat(chunks, totalBytes),
+    discoveryOpen,
+    stateNotFoundPayload,
+  };
+}
+
 async function handleNonStreaming({
   runtime,
   config,
@@ -16529,6 +23165,10 @@ async function handleNonStreaming({
   upstreamResponse,
   res,
   latencyGuard,
+  onProviderPoolUpstreamOutcome = null,
+  isProviderPoolAffinityStateNotFoundPayload = null,
+  onProviderPoolAffinitySuccess = null,
+  stripProviderPoolSetCookie = false,
 }) {
   const throwIfTotalDeadlineExpired = (message) => {
     if (latencyGuard?.expireTotalDeadlineIfNeeded({ overrideExisting: true })) {
@@ -16572,6 +23212,21 @@ async function handleNonStreaming({
     parsed,
     bodyBuffer,
   );
+  const affinityStateNotFound = isProviderPoolAffinityStateNotFoundPayload?.(parsed) === true;
+  if (!affinityStateNotFound) {
+    onProviderPoolUpstreamOutcome?.({
+      status: upstreamResponse.status,
+      payload: parsed,
+      upstreamPolicy,
+      headers: upstreamResponse.headers,
+    });
+  }
+  if (affinityStateNotFound) {
+    return {
+      affinityDiscoveryNext: true,
+      errorPayload: parsed,
+    };
+  }
   throwIfTotalDeadlineExpired("upstream total deadline expired during non-stream inspection");
 
   recordInspectedResponseForSample(
@@ -16635,7 +23290,7 @@ async function handleNonStreaming({
       const policyErrorBody = buildUpstreamPolicyErrorBody(upstreamPolicy, requestTracking);
       throwIfTotalDeadlineExpired("upstream total deadline expired before policy 502 forwarding");
       recordUpstreamPolicyOutcome(monitor, upstreamPolicy.trigger, "return_502");
-      recordBlockedResponse(monitor, "non-stream");
+      recordBlockedResponse(monitor, "non-stream", "error_retry");
       res.writeHead(502, {
         "content-type": "application/json; charset=utf-8",
         "x-codex-retry-gateway-reason": upstreamPolicy.reasonHeader,
@@ -16664,7 +23319,9 @@ async function handleNonStreaming({
       ? stripEncryptedContentFromBodyBuffer(bodyBuffer)
       : bodyBuffer;
     finalizeModelInsights(monitor, pathname, modelContext, parsed);
-    copyHeadersToClient(upstreamResponse.headers, res);
+    copyHeadersToClient(upstreamResponse.headers, res, {
+      stripSetCookie: stripProviderPoolSetCookie,
+    });
     throwIfTotalDeadlineExpired("upstream total deadline expired before policy pass-through forwarding");
     recordUpstreamPolicyOutcome(monitor, upstreamPolicy.trigger, "pass_through");
     res.writeHead(upstreamResponse.status);
@@ -16707,12 +23364,12 @@ async function handleNonStreaming({
       );
       if (canGuardRetry) {
         throwIfTotalDeadlineExpired("upstream total deadline expired before reasoning retry");
-        recordBlockedResponse(monitor, "non-stream");
+        recordBlockedResponse(monitor, "non-stream", "reasoning");
         return { guardRetry: true };
       }
       const blockedBody = buildBlockedBody(pathname, ruleMatch.blockedReasoning, config.non_stream_status_code);
       throwIfTotalDeadlineExpired("upstream total deadline expired before reasoning block forwarding");
-      recordBlockedResponse(monitor, "non-stream");
+      recordBlockedResponse(monitor, "non-stream", "reasoning");
       res.writeHead(config.non_stream_status_code, {
         "content-type": "application/json; charset=utf-8",
         "x-codex-retry-gateway-reason": "reasoning-guard-triggered",
@@ -16743,7 +23400,17 @@ async function handleNonStreaming({
     modelContext,
     upstreamResponse.status >= 400 ? parsed : null,
   );
-  copyHeadersToClient(upstreamResponse.headers, res);
+  if (
+    upstreamResponse.status >= 200 &&
+    upstreamResponse.status < 300 &&
+    isSuccessfulResponsesNonStreamPayload(parsed) &&
+    !requestTracking?.client_disconnect_signal?.aborted
+  ) {
+    onProviderPoolAffinitySuccess?.(modelContext.responseId);
+  }
+  copyHeadersToClient(upstreamResponse.headers, res, {
+    stripSetCookie: stripProviderPoolSetCookie,
+  });
   throwIfTotalDeadlineExpired("upstream total deadline expired before non-stream forwarding");
   res.writeHead(upstreamResponse.status);
   markReasoningSampleClientHeadersSent(reasoningSample);
@@ -16794,6 +23461,13 @@ async function handleStreaming({
   res,
   abortController,
   latencyGuard,
+  onProviderPoolUpstreamOutcome = null,
+  onProviderPoolTransportFailure = null,
+  canProviderPoolSwitch = null,
+  isProviderPoolAffinityStateNotFoundPayload = null,
+  providerPoolAffinityDiscovery = false,
+  onProviderPoolAffinitySuccess = null,
+  stripProviderPoolSetCookie = false,
 }) {
   const streamAction = normalizeStreamAction(config.stream_action);
   const reasoningRulesDisabled =
@@ -16817,20 +23491,12 @@ async function handleStreaming({
     errorMessageRetry.enabled && errorMessageRetry.max_retries > 0;
   const deferClientForwarding =
     (reasoningRulesDisabled && Boolean(config.latency_guard?.enabled)) ||
-    (!strict502Mode && (capacityResponseControlRequired || errorMessageResponseControlRequired));
+    (!strict502Mode && (capacityResponseControlRequired || errorMessageResponseControlRequired)) ||
+    providerPoolAffinityDiscovery ||
+    Boolean(canProviderPoolSwitch?.());
   const parseAsSse = isSseContentType(upstreamResponse.headers.get("content-type"));
   const reader = upstreamResponse.body.getReader();
-  const sseState = {
-    buffer: Buffer.alloc(0),
-    bom_pending: true,
-    bom_removed_count: 0,
-    discarding_oversized_event: false,
-    oversized_candidate_event_count: 0,
-    oversized_event_count: 0,
-    sse_candidate: parseAsSse,
-    sse_like: parseAsSse,
-    unrecognized_event_count: 0,
-  };
+  const sseState = createSseInspectionState(parseAsSse);
 
   let wroteAnyChunk = false;
   let observedReasoning = null;
@@ -16840,8 +23506,14 @@ async function handleStreaming({
   let observedOnlyMatchedRule = false;
   let observedCapacityPayload = null;
   let observedErrorMessagePayload = null;
+  const affinitySseTerminalState = createResponsesSseTerminalState();
+  let affinityDiscoveryInspectionOpen = providerPoolAffinityDiscovery;
   const bufferedChunks = [];
   let bufferedBytes = 0;
+
+  const observeProviderPoolAffinityStreamPayload = (payload) => {
+    observeResponsesSseTerminalPayload(affinitySseTerminalState, payload);
+  };
 
   const throwIfTotalDeadlineExpired = (message) => {
     if (latencyGuard?.expireTotalDeadlineIfNeeded({ overrideExisting: true })) {
@@ -16874,7 +23546,7 @@ async function handleStreaming({
     });
   };
 
-  const handleInspectionLimitExceeded = (inspectionLimitError) => {
+  const handleInspectionLimitExceeded = async (inspectionLimitError) => {
     if (!inspectedRecorded) {
       recordInspectedResponseForSample(
         monitor,
@@ -16886,9 +23558,9 @@ async function handleStreaming({
       inspectedRecorded = true;
     }
     setRequestTrackingOutcome(requestTracking, "inspected");
-    recordBlockedResponse(monitor, "stream");
+    recordBlockedResponse(monitor, "stream", "inspection_limit");
     abortController.abort();
-    reader.cancel().catch(() => {});
+    await settleUpstreamStreamReaderCancel(reader);
     finalizeModelInsights(monitor, pathname, modelContext);
     if (!res.headersSent && !wroteAnyChunk) {
       res.writeHead(502, {
@@ -16933,7 +23605,9 @@ async function handleStreaming({
       }
       return;
     }
-    copyHeadersToClient(upstreamResponse.headers, res);
+    copyHeadersToClient(upstreamResponse.headers, res, {
+      stripSetCookie: stripProviderPoolSetCookie,
+    });
     throwIfTotalDeadlineExpired("upstream total deadline expired before client forwarding");
     if (options.enforceFirstProgressDeadline) {
       throwIfFirstProgressDeadlineExpired(
@@ -16966,6 +23640,12 @@ async function handleStreaming({
       errorPayload,
       null,
     );
+    onProviderPoolUpstreamOutcome?.({
+      status: upstreamResponse.status,
+      payload: errorPayload,
+      upstreamPolicy,
+      headers: upstreamResponse.headers,
+    });
     if (!["capacity", "error_message"].includes(upstreamPolicy?.trigger)) {
       return null;
     }
@@ -17020,8 +23700,8 @@ async function handleStreaming({
         upstreamPolicy,
         errorPayload,
         upstream_error_content: buildInterceptErrorStreamContentPreview(
-          bufferedChunks,
           upstreamResponse.headers.get("content-type"),
+          errorPayload,
         ),
         retryDelayMs: retryDelay.retryDelayMs,
         retryRemaining: retryState.remaining,
@@ -17031,7 +23711,7 @@ async function handleStreaming({
     if (actionExhaustsTo502(upstreamPolicy.action) && responseControlAvailable) {
       finalizeModelInsights(monitor, pathname, modelContext, errorPayload);
       recordUpstreamPolicyOutcome(monitor, upstreamPolicy.trigger, "return_502");
-      recordBlockedResponse(monitor, "stream");
+      recordBlockedResponse(monitor, "stream", "error_retry");
       res.writeHead(502, {
         "content-type": "application/json; charset=utf-8",
         "x-codex-retry-gateway-reason": upstreamPolicy.reasonHeader,
@@ -17046,8 +23726,8 @@ async function handleStreaming({
         blockedByGateway: true,
         failureSummary: buildFailureSummary(null, errorPayload),
         upstreamErrorContent: buildInterceptErrorStreamContentPreview(
-          bufferedChunks,
           upstreamResponse.headers.get("content-type"),
+          errorPayload,
         ),
       });
       return { handled: true };
@@ -17096,6 +23776,7 @@ async function handleStreaming({
       readResult = await reader.read();
     } catch (error) {
       if (requestTracking?.client_disconnect_signal?.aborted) {
+        await settleUpstreamStreamReaderCancel(reader);
         if (!inspectedRecorded) {
           recordInspectedResponseForSample(
             monitor,
@@ -17124,6 +23805,15 @@ async function handleStreaming({
         throw error;
       }
       if (isExpectedStreamTermination(error)) {
+        await settleUpstreamStreamReaderCancel(reader);
+        onProviderPoolTransportFailure?.();
+        if (
+          !res.headersSent &&
+          !wroteAnyChunk &&
+          canProviderPoolSwitch?.()
+        ) {
+          return { providerSwitch: true, error };
+        }
         reasoningSample.upstream_stream_terminated = true;
         if (!inspectedRecorded) {
           recordInspectedResponseForSample(
@@ -17184,13 +23874,58 @@ async function handleStreaming({
       }
       const finalPayloadAtMs = Date.now();
       let eofHasMeaningfulProgress = false;
-      for (const payload of flushSsePayloads(sseState)) {
+      for (const payload of flushSsePayloads(sseState, { endOfStream: true })) {
+        observeProviderPoolAffinityStreamPayload(payload);
         applyPayloadModelSignals(modelContext, payload, {
           fromStream: true,
           fromFinalResponse: payload?.type === "response.completed",
         });
         applyParsedUsageToReasoningSample(reasoningSample, payload);
         applyStructureSignalsFromPayload(payload, structureAccumulator, { fromStream: true });
+        const affinityStateNotFound =
+          isProviderPoolAffinityStateNotFoundPayload?.(payload) === true;
+        if (
+          affinityDiscoveryInspectionOpen &&
+          affinityStateNotFound &&
+          !res.headersSent &&
+          !wroteAnyChunk
+        ) {
+          return {
+            affinityDiscoveryNext: true,
+            errorPayload: payload,
+          };
+        }
+        const providerPoolPolicy = !affinityStateNotFound && extractProviderPoolErrorEnvelope(payload)
+          ? classifyUpstreamErrorPolicy(
+              config,
+              upstreamResponse,
+              payload,
+              null,
+            )
+          : null;
+        if (providerPoolPolicy) {
+          onProviderPoolUpstreamOutcome?.({
+            status: upstreamResponse.status,
+            payload,
+            upstreamPolicy: providerPoolPolicy,
+            headers: upstreamResponse.headers,
+          });
+          if (
+            !res.headersSent &&
+            !wroteAnyChunk &&
+            canProviderPoolSwitch?.({
+              status: upstreamResponse.status,
+              payload,
+              upstreamPolicy: providerPoolPolicy,
+            })
+          ) {
+            return {
+              providerSwitch: true,
+              errorPayload: payload,
+              upstreamPolicy: providerPoolPolicy,
+            };
+          }
+        }
         if (payloadHasVisibleContent(payload)) {
           markReasoningSampleFirstContent(reasoningSample, finalPayloadAtMs);
         }
@@ -17221,6 +23956,21 @@ async function handleStreaming({
       if (observedErrorPayload) {
         return handleStreamingErrorPolicy(observedErrorPayload);
       }
+      const successfulResponsesStream = isResponsesPath(pathname)
+        ? isCleanSuccessfulResponsesSse({
+            status: upstreamResponse.status,
+            terminalState: affinitySseTerminalState,
+            inspectionState: sseState,
+            clientAborted: requestTracking?.client_disconnect_signal?.aborted,
+          })
+        : null;
+      onProviderPoolUpstreamOutcome?.({
+        status: upstreamResponse.status,
+        payload: null,
+        upstreamPolicy: null,
+        headers: upstreamResponse.headers,
+        successfulResponse: successfulResponsesStream,
+      });
       const finalRuleMatch = buildInterceptRuleMatch(
         config,
         observedReasoning,
@@ -17276,7 +24026,7 @@ async function handleStreaming({
         }
         observedMatchedRule = true;
         if (shouldIntercept && canReturnBlockedStatus) {
-          recordBlockedResponse(monitor, "stream");
+          recordBlockedResponse(monitor, "stream", "reasoning");
           finalizeModelInsights(monitor, pathname, modelContext);
           if (canContinuationRecover) {
             appendContinuationRecoveryFoldRound(requestTracking, Buffer.concat(bufferedChunks));
@@ -17315,9 +24065,9 @@ async function handleStreaming({
           return { handled: true };
         }
         if (mustDisconnectAfterForward) {
-          recordBlockedResponse(monitor, "stream");
+          recordBlockedResponse(monitor, "stream", "reasoning");
           abortController.abort();
-          reader.cancel().catch(() => {});
+          await settleUpstreamStreamReaderCancel(reader);
           finalizeModelInsights(monitor, pathname, modelContext);
           res.destroy();
           finishReasoningSample({
@@ -17342,6 +24092,9 @@ async function handleStreaming({
       }
       setRequestTrackingOutcome(requestTracking, "inspected");
       finalizeModelInsights(monitor, pathname, modelContext);
+      if (successfulResponsesStream === true) {
+        onProviderPoolAffinitySuccess?.(modelContext.responseId);
+      }
       if (strict502Mode) {
         const rawFinalBody = buildContinuationRecoveryFoldedBody(
           requestTracking,
@@ -17380,6 +24133,14 @@ async function handleStreaming({
       throw new Error("upstream total deadline expired before stream chunk processing");
     }
     const chunkBuffer = Buffer.from(value);
+    if (
+      affinityDiscoveryInspectionOpen &&
+      !res.headersSent &&
+      !wroteAnyChunk &&
+      bufferedBytes + chunkBuffer.length > PRE_PROGRESS_BUFFER_LIMIT_BYTES
+    ) {
+      affinityDiscoveryInspectionOpen = false;
+    }
     markReasoningSampleFirstChunk(reasoningSample, nowMs);
     markReasoningSampleFinalChunk(reasoningSample, nowMs);
     const inspectedChunk = inspectSseChunk(sseState, value);
@@ -17420,12 +24181,61 @@ async function handleStreaming({
       markReasoningSampleFirstProgress(reasoningSample, nowMs);
     }
     for (const payload of payloads) {
+      observeProviderPoolAffinityStreamPayload(payload);
       applyPayloadModelSignals(modelContext, payload, {
         fromStream: true,
         fromFinalResponse: payload?.type === "response.completed",
       });
       applyParsedUsageToReasoningSample(reasoningSample, payload);
       applyStructureSignalsFromPayload(payload, structureAccumulator, { fromStream: true });
+      const affinityStateNotFound =
+        isProviderPoolAffinityStateNotFoundPayload?.(payload) === true;
+      if (
+        affinityDiscoveryInspectionOpen &&
+        affinityStateNotFound &&
+        !res.headersSent &&
+        !wroteAnyChunk
+      ) {
+        abortController.abort();
+        await settleUpstreamStreamReaderCancel(reader);
+        return {
+          affinityDiscoveryNext: true,
+          errorPayload: payload,
+        };
+      }
+      const providerPoolPolicy = !affinityStateNotFound && extractProviderPoolErrorEnvelope(payload)
+        ? classifyUpstreamErrorPolicy(
+            config,
+            upstreamResponse,
+            payload,
+            null,
+          )
+        : null;
+      if (providerPoolPolicy) {
+        onProviderPoolUpstreamOutcome?.({
+          status: upstreamResponse.status,
+          payload,
+          upstreamPolicy: providerPoolPolicy,
+          headers: upstreamResponse.headers,
+        });
+        if (
+          !res.headersSent &&
+          !wroteAnyChunk &&
+          canProviderPoolSwitch?.({
+            status: upstreamResponse.status,
+            payload,
+            upstreamPolicy: providerPoolPolicy,
+          })
+        ) {
+          abortController.abort();
+          await settleUpstreamStreamReaderCancel(reader);
+          return {
+            providerSwitch: true,
+            errorPayload: payload,
+            upstreamPolicy: providerPoolPolicy,
+          };
+        }
+      }
       if (payloadHasVisibleContent(payload)) {
         markReasoningSampleFirstContent(reasoningSample, nowMs);
       }
@@ -17504,10 +24314,10 @@ async function handleStreaming({
         continue;
       }
 
-      recordBlockedResponse(monitor, "stream");
+      recordBlockedResponse(monitor, "stream", "reasoning");
       if (canReturnBlockedStatus) {
         abortController.abort();
-        reader.cancel().catch(() => {});
+        await settleUpstreamStreamReaderCancel(reader);
         finalizeModelInsights(monitor, pathname, modelContext);
         if (canContinuationRecover) {
           appendContinuationRecoveryFoldRound(requestTracking, Buffer.concat([...bufferedChunks, chunkBuffer]));
@@ -17541,7 +24351,7 @@ async function handleStreaming({
         });
       } else {
         abortController.abort();
-        reader.cancel().catch(() => {});
+        await settleUpstreamStreamReaderCancel(reader);
         res.socket?.destroy();
         finalizeModelInsights(monitor, pathname, modelContext);
         finishReasoningSample({
@@ -17554,7 +24364,23 @@ async function handleStreaming({
       return { handled: true };
     }
 
-    if (strict502Mode) {
+    if (
+      providerPoolAffinityDiscovery &&
+      !strict502Mode &&
+      !reasoningSample.response_forwarding_started
+    ) {
+      const exceedsBufferLimit =
+        bufferedBytes + chunkBuffer.length > PRE_PROGRESS_BUFFER_LIMIT_BYTES;
+      if (exceedsBufferLimit) {
+        if (bufferedChunks.length > 0) {
+          flushBufferedChunksToClient();
+        }
+        writeClientChunk(chunkBuffer);
+      } else {
+        bufferedChunks.push(chunkBuffer);
+        bufferedBytes += chunkBuffer.length;
+      }
+    } else if (strict502Mode) {
       bufferedChunks.push(chunkBuffer);
       bufferedBytes += chunkBuffer.length;
     } else if (deferClientForwarding && !reasoningSample.response_forwarding_started) {
@@ -17582,8 +24408,17 @@ async function handleStreaming({
 }
 
 async function proxyRequest(runtime, req, res) {
+  runtime.inflight_request_count = Math.max(0, Number(runtime.inflight_request_count) || 0) + 1;
+  try {
+    return await proxyRequestTracked(runtime, req, res);
+  } finally {
+    runtime.inflight_request_count = Math.max(0, runtime.inflight_request_count - 1);
+  }
+}
+
+async function proxyRequestTracked(runtime, req, res) {
   const { logger } = runtime;
-  const config = runtime.config;
+  let config = runtime.config;
   const incomingUrl = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
   const pathname = normalizePath(incomingUrl.pathname);
   const requestTracking = {
@@ -17622,6 +24457,14 @@ async function proxyRequest(runtime, req, res) {
     return;
   }
 
+  if (config.provider_pool?.enabled && !isProviderPoolSupportedPath(pathname)) {
+    throw createProviderPoolDispatchError(
+      `provider pool does not support endpoint ${pathname}`,
+      "provider_pool_endpoint_unsupported",
+      404,
+    );
+  }
+
   req.__codexRetryGatewayProxyTracked = true;
   requestTracking.gateway_request_id = nextGatewayRequestId(runtime.reasoningBehavior);
   requestTracking.pathname = pathname;
@@ -17632,7 +24475,7 @@ async function proxyRequest(runtime, req, res) {
   Object.assign(requestTracking, extractCodexTurnIdentifiers(req.headers, null));
   requestTracking.intercept_exempt_reason = null;
   req.__codexRetryGatewayRequestTracking = requestTracking;
-  const upstreamUrl = buildUpstreamUrl(config.upstream_base_url, incomingUrl);
+  let upstreamUrl = buildUpstreamUrl(getInitialUpstreamBaseUrl(config), incomingUrl);
   requestTracking.request_link_entry = recordRequestLink(runtime.monitor, {
     method: req.method,
     url: upstreamUrl,
@@ -17644,10 +24487,32 @@ async function proxyRequest(runtime, req, res) {
   });
   attachRequestLinkResponseCapture(requestTracking.request_link_entry, res);
 
-  let requestBody;
+  const executionLease = await acquireProxyExecutionSlot(runtime, requestTracking, req, res);
+  if (!executionLease) {
+    return;
+  }
+  let providerPoolAffinityBindingLease = null;
   try {
+    // 排队期间只保存轻量 ticket；获准后才读取当前配置和完整请求体。
+    config = runtime.config;
+    if (config.provider_pool?.enabled && !isProviderPoolSupportedPath(pathname)) {
+      throw createProviderPoolDispatchError(
+        `provider pool does not support endpoint ${pathname}`,
+        "provider_pool_endpoint_unsupported",
+        404,
+      );
+    }
+    upstreamUrl = buildUpstreamUrl(getInitialUpstreamBaseUrl(config), incomingUrl);
+    const updatedRequestLinkUrl = sanitizeRequestLinkUrl(upstreamUrl);
+    if (requestTracking.request_link_entry && updatedRequestLinkUrl) {
+      requestTracking.request_link_entry.url = updatedRequestLinkUrl;
+      requestTracking.request_link_entry.updated_at = new Date().toISOString();
+    }
+
+    let requestBody;
+    try {
     requestBody = await readRequestBody(req, config.request_body_limit_bytes);
-  } catch (error) {
+    } catch (error) {
     const requestBodyLimitExceeded = error?.code === "request_body_limit_exceeded";
     const clientDisconnected =
       !requestBodyLimitExceeded &&
@@ -17689,11 +24554,16 @@ async function proxyRequest(runtime, req, res) {
       setRequestTrackingOutcome(requestTracking, "client_disconnected");
       return;
     }
-    throw error;
-  }
-  let requestJson = isJsonContentType(req.headers["content-type"])
+      throw error;
+    }
+    let requestJson = isJsonContentType(req.headers["content-type"])
     ? parseJsonSafely(requestBody)
     : null;
+  const originalPreviousResponseId =
+    typeof requestJson?.previous_response_id === "string" &&
+    requestJson.previous_response_id.length > 0
+      ? requestJson.previous_response_id
+      : null;
   requestTracking.requestJson = requestJson;
   requestTracking.request_kind = detectRequestKind(req.headers, requestJson);
   Object.assign(requestTracking, extractCodexTurnIdentifiers(req.headers, requestJson));
@@ -17733,6 +24603,99 @@ async function proxyRequest(runtime, req, res) {
   requestTracking.strip_encrypted_reasoning_response =
     preparedContinuationRequest.autoAddedEncryptedReasoning === true ||
     shouldStripEncryptedContentFromContinuationResponse(config, pathname, shouldInspect, requestJson);
+  const requestedModel = requestJson?.model ?? null;
+  requestTracking.requested_model = requestedModel;
+  let immutableAttemptRequestJson = cloneJsonValue(requestJson);
+  let immutableAttemptRequestBody = Buffer.from(requestBody);
+  const providerPoolRequestTask = {
+    requestId: requestTracking.gateway_request_id,
+    endpointKind: isResponsesPath(pathname) ? "responses" : "chat_completions",
+    requestedModel,
+    affinity: null,
+  };
+  let providerPoolAffinityContext = null;
+  if (isProviderPoolAffinityEnabled(config, pathname)) {
+    const affinityRuntime = getCurrentProviderPoolRuntime(runtime);
+    if (originalPreviousResponseId) {
+      const acquiredBinding = runtime.providerPoolAffinityStore.acquire(
+        originalPreviousResponseId,
+      );
+      const constraint = acquiredBinding
+        ? resolveCurrentProviderPoolAffinityConstraint(
+            affinityRuntime,
+            acquiredBinding.binding,
+          )
+        : null;
+      if (acquiredBinding && constraint) {
+        providerPoolAffinityBindingLease = acquiredBinding;
+        providerPoolAffinityContext = {
+          mode: "hit",
+          previousResponseId: originalPreviousResponseId,
+          binding: acquiredBinding.binding,
+          staleBinding: null,
+          constraint,
+          candidates: null,
+          candidateIndex: -1,
+        };
+      } else {
+        providerPoolAffinityBindingLease = acquiredBinding;
+        providerPoolAffinityContext = createProviderPoolAffinityDiscoveryContext(
+          affinityRuntime,
+          providerPoolRequestTask,
+          {
+            previousResponseId: originalPreviousResponseId,
+            binding: acquiredBinding?.binding || null,
+            staleBinding: acquiredBinding?.binding || null,
+          },
+        );
+      }
+    } else {
+      providerPoolAffinityContext = {
+        mode: "new",
+        previousResponseId: null,
+        binding: null,
+        staleBinding: null,
+        constraint: null,
+        candidates: null,
+        candidateIndex: -1,
+      };
+    }
+  }
+  const excludedProviderPoolCandidateIds = new Set();
+  let providerSwitchesThisRound = 0;
+  let providerSwitchesTotal = 0;
+  const resetProviderSwitchRound = () => {
+    excludedProviderPoolCandidateIds.clear();
+    providerSwitchesThisRound = 0;
+  };
+  const canSwitchProviderPoolCandidate = (poolRuntime, lease) => {
+    if (
+      !poolRuntime ||
+      !lease ||
+      res.headersSent ||
+      providerPoolAffinityContext?.mode === "hit" ||
+      providerPoolAffinityContext?.mode === "discover"
+    ) {
+      return false;
+    }
+    const selection = poolRuntime.config?.selection || {};
+    if (
+      providerSwitchesThisRound >= Number(selection.max_provider_switches_per_round || 0) ||
+      providerSwitchesTotal >= Number(selection.max_provider_switches_per_request || 0)
+    ) {
+      return false;
+    }
+    const excludedCandidateIds = new Set(excludedProviderPoolCandidateIds);
+    excludedCandidateIds.add(lease.candidateId);
+    return hasStaticProviderPoolCandidate(poolRuntime, providerPoolRequestTask, {
+      excludedCandidateIds,
+    });
+  };
+  const recordProviderPoolSwitch = (lease) => {
+    excludedProviderPoolCandidateIds.add(lease.candidateId);
+    providerSwitchesThisRound += 1;
+    providerSwitchesTotal += 1;
+  };
   requestTracking.total_deadline_at_ms = null;
   let guardRetryAttemptsUsed = 0;
   let totalRetryAttemptsUsed = 0;
@@ -17763,7 +24726,11 @@ async function proxyRequest(runtime, req, res) {
         pendingRetry.upstreamPolicy.trigger,
         "retry",
       );
-      recordBlockedResponse(runtime.monitor, pendingRetry.streamKind || "non-stream");
+      recordBlockedResponse(
+        runtime.monitor,
+        pendingRetry.streamKind || "non-stream",
+        "error_retry",
+      );
       finalizeModelInsights(
         runtime.monitor,
         pathname,
@@ -17858,7 +24825,7 @@ async function proxyRequest(runtime, req, res) {
     recordReasoningBehaviorSample(runtime, reasoningSample);
   };
 
-  while (true) {
+    while (true) {
     const retryDispatch = pendingRetryDispatch;
     if (requestTracking.client_disconnect_signal?.aborted) {
       pendingRetryDispatch = null;
@@ -17890,9 +24857,281 @@ async function proxyRequest(runtime, req, res) {
     );
     const structureAccumulator = createStructureAccumulator();
     let latencyGuard = null;
+    let providerPoolRuntimeForLease = null;
+    let providerPoolLease = null;
+    let providerPoolHealthRecorder = null;
+    markRequestLinkPhase(requestTracking.request_link_entry, "preparing");
+    const releaseProviderPoolLeaseForAttempt = () => {
+      if (!providerPoolLease) return false;
+      const released = releaseCompositeLease(providerPoolRuntimeForLease, providerPoolLease);
+      reasoningSample.lease_released_at_ms = Number.isFinite(providerPoolLease.releasedAtMs)
+        ? providerPoolLease.releasedAtMs
+        : null;
+      reasoningSample.delivery_committed = Boolean(
+        reasoningSample.response_forwarding_started ||
+        Number.isFinite(reasoningSample.client_headers_sent_at_ms) ||
+        res.headersSent,
+      );
+      syncRequestLinkAttemptProviderPoolTelemetry(requestTracking, reasoningSample);
+      return released;
+    };
+    const advanceProviderPoolAffinityDiscovery = (errorPayload) => {
+      if (providerPoolAffinityContext?.mode !== "discover") return false;
+      const rejectedCandidate =
+        providerPoolAffinityContext.constraint ||
+        providerPoolAffinityContext.candidates[providerPoolAffinityContext.candidateIndex] ||
+        null;
+      const rejectedStateScopeKey = buildProviderPoolAffinityScopeKey(rejectedCandidate);
+      if (rejectedStateScopeKey) {
+        providerPoolAffinityContext.rejectedStateScopeKeys.add(rejectedStateScopeKey);
+      }
+      const nextCandidateIndex = providerPoolAffinityContext.candidateIndex + 1;
+      providerPoolAffinityContext.candidateIndex = nextCandidateIndex;
+      providerPoolAffinityContext.constraint = null;
+      const latestProviderPoolRuntime = getCurrentProviderPoolRuntime(runtime);
+      if (
+        nextCandidateIndex >= providerPoolAffinityContext.candidates.length &&
+        latestProviderPoolRuntime === providerPoolAffinityContext.candidateRuntime
+      ) {
+        throw createProviderPoolDispatchError(
+          "all provider affinity discovery candidates rejected previous_response_id",
+          "response_affinity_unresolved",
+          409,
+        );
+      }
+      totalRetryAttemptsUsed = attemptIndex + 1;
+      completeReasoningBehaviorSample({
+        runtime,
+        sample: reasoningSample,
+        structure: structureAccumulator,
+        modelContext,
+        finalAction: "response_affinity_discovery_next",
+        failureSummary: buildFailureSummary(null, errorPayload),
+      });
+      return true;
+    };
+    const isCurrentProviderPoolAffinityStateNotFound = (payload) =>
+      providerPoolAffinityContext?.mode === "discover" &&
+      providerPoolLease &&
+      isProviderPoolAffinityStateNotFound(providerPoolLease.providerConfig, payload);
+    const commitCurrentProviderPoolAffinitySuccess = (responseId) =>
+      commitProviderPoolAffinitySuccess(
+        runtime,
+        providerPoolAffinityContext,
+        providerPoolLease,
+        responseId,
+      );
 
     try {
       const upstreamHeaders = cloneHeadersForUpstream(req.headers);
+      let attemptUpstreamUrl = upstreamUrl;
+      let attemptRequestBody = requestBody;
+      const dispatchCheckAtMs = Date.now();
+      if (
+        pendingRetryDispatch?.latencyGuard.expireTotalDeadlineIfNeeded({
+          overrideExisting: true,
+          nowMs: dispatchCheckAtMs,
+        })
+      ) {
+        const timedOutRetry = pendingRetryDispatch;
+        pendingRetryDispatch = null;
+        handlePendingRetryTotalTimeout(timedOutRetry);
+        return;
+      }
+      if (requestTracking.client_disconnect_signal?.aborted) {
+        pendingRetryDispatch = null;
+        if (retryDispatch) {
+          handlePendingRetryClientDisconnect(retryDispatch);
+        } else {
+          handleInitialClientDisconnectBeforeDispatch({
+            modelContext,
+            reasoningSample,
+            structureAccumulator,
+          });
+        }
+        return;
+      }
+      while (true) {
+        const currentProviderPoolRuntime = getCurrentProviderPoolRuntime(runtime);
+        if (!currentProviderPoolRuntime) {
+          markRequestLinkPhase(requestTracking.request_link_entry, "preparing");
+          attemptUpstreamUrl = buildUpstreamUrl(runtime.config.upstream_base_url, incomingUrl);
+          break;
+        }
+        if (providerPoolAffinityContext?.mode === "hit") {
+          const currentConstraint = resolveCurrentProviderPoolAffinityConstraint(
+            currentProviderPoolRuntime,
+            providerPoolAffinityContext.binding,
+          );
+          if (currentConstraint) {
+            providerPoolAffinityContext.constraint = currentConstraint;
+          } else {
+            const staleBinding = providerPoolAffinityContext.binding;
+            providerPoolAffinityContext = createProviderPoolAffinityDiscoveryContext(
+              currentProviderPoolRuntime,
+              providerPoolRequestTask,
+              {
+                previousResponseId: originalPreviousResponseId,
+                binding: staleBinding,
+                staleBinding,
+              },
+            );
+          }
+        }
+        if (providerPoolAffinityContext?.mode === "discover") {
+          if (providerPoolAffinityContext.candidateRuntime !== currentProviderPoolRuntime) {
+            refreshProviderPoolAffinityDiscoveryContext(
+              providerPoolAffinityContext,
+              currentProviderPoolRuntime,
+              providerPoolRequestTask,
+            );
+          }
+          if (providerPoolAffinityContext.sourceCandidateCount === 0) {
+            throw createProviderPoolDispatchError(
+              "provider pool has no statically eligible affinity discovery candidate",
+              "provider_pool_no_eligible_candidate",
+            );
+          }
+          if (providerPoolAffinityContext.candidates.length === 0) {
+            throw createProviderPoolDispatchError(
+              "all provider affinity discovery candidates rejected previous_response_id",
+              "response_affinity_unresolved",
+              409,
+            );
+          }
+          providerPoolAffinityContext.constraint =
+            providerPoolAffinityContext.candidates[
+              providerPoolAffinityContext.candidateIndex
+            ] || null;
+          if (!providerPoolAffinityContext.constraint) {
+            throw createProviderPoolDispatchError(
+              "all provider affinity discovery candidates rejected previous_response_id",
+              "response_affinity_unresolved",
+              409,
+            );
+          }
+        }
+        providerPoolRequestTask.affinity =
+          providerPoolAffinityContext?.mode === "hit" ||
+          providerPoolAffinityContext?.mode === "discover"
+            ? providerPoolAffinityContext.constraint
+            : null;
+        markRequestLinkPhase(requestTracking.request_link_entry, "dispatch_waiting");
+        const leaseResult = await acquireCompositeLease(
+          currentProviderPoolRuntime,
+          providerPoolRequestTask,
+          {
+            excludedCandidateIds: excludedProviderPoolCandidateIds,
+            signal: abortController.signal,
+          },
+        );
+        if (leaseResult.lease) {
+          if (
+            requestTracking.client_disconnect_signal?.aborted ||
+            runtime.shutting_down ||
+            currentProviderPoolRuntime.config !== runtime.config.provider_pool
+          ) {
+            releaseCompositeLease(currentProviderPoolRuntime, leaseResult.lease);
+            if (requestTracking.client_disconnect_signal?.aborted) {
+              pendingRetryDispatch = null;
+              if (retryDispatch) {
+                handlePendingRetryClientDisconnect(retryDispatch);
+              } else {
+                handleInitialClientDisconnectBeforeDispatch({
+                  modelContext,
+                  reasoningSample,
+                  structureAccumulator,
+                });
+              }
+              return;
+            }
+            if (runtime.shutting_down) throw createGatewayShuttingDownError();
+            continue;
+          }
+          providerPoolRuntimeForLease = currentProviderPoolRuntime;
+          providerPoolLease = leaseResult.lease;
+          markRequestLinkPhase(requestTracking.request_link_entry, "preparing");
+          const selectionReason = providerPoolAffinityContext?.mode === "hit"
+            ? "affinity_hit"
+            : providerPoolAffinityContext?.mode === "discover"
+              ? "affinity_discovery"
+              : providerSwitchesTotal > 0
+                ? "provider_switch"
+                : retryDispatch
+                  ? "retry_dispatch"
+                  : providerPoolLease.selectionMode;
+          applyProviderPoolLeaseToReasoningSample(reasoningSample, providerPoolLease, {
+            requestedModel,
+            selectionReason,
+            switchIndex: providerSwitchesTotal,
+          });
+          providerPoolHealthRecorder = createProviderPoolAttemptHealthRecorder(
+            runtime,
+            providerPoolLease,
+            requestTracking,
+            reasoningSample,
+          );
+          attemptUpstreamUrl = buildUpstreamUrl(
+            providerPoolLease.providerConfig.base_url,
+            incomingUrl,
+          );
+          attemptRequestBody = buildProviderPoolAttemptBody(
+            immutableAttemptRequestBody,
+            immutableAttemptRequestJson,
+            providerPoolLease.routedModel,
+          );
+          applyProviderPoolCredential(upstreamHeaders, providerPoolLease.accountConfig);
+          modelContext.routedModel = providerPoolLease.routedModel;
+          break;
+        }
+        if (
+          leaseResult.reason === "client_aborted" ||
+          requestTracking.client_disconnect_signal?.aborted
+        ) {
+          pendingRetryDispatch = null;
+          if (retryDispatch) {
+            handlePendingRetryClientDisconnect(retryDispatch);
+          } else {
+            handleInitialClientDisconnectBeforeDispatch({
+              modelContext,
+              reasoningSample,
+              structureAccumulator,
+            });
+          }
+          return;
+        }
+        if (leaseResult.reason === "gateway_shutting_down" || runtime.shutting_down) {
+          throw createGatewayShuttingDownError();
+        }
+        if (
+          leaseResult.reason === "runtime_replaced" ||
+          leaseResult.reason === "runtime_retired" ||
+          leaseResult.reason === "provider_pool_disabled"
+        ) {
+          if (
+            leaseResult.reason === "runtime_retired" &&
+            runtime.providerPoolRuntime === currentProviderPoolRuntime
+          ) {
+            runtime.providerPoolRuntime = null;
+          }
+          continue;
+        }
+        if (leaseResult.reason === "no_static_candidate") {
+          throw createProviderPoolDispatchError(
+            "provider pool has no statically eligible candidate for this endpoint/model",
+            "provider_pool_no_eligible_candidate",
+          );
+        }
+        throw createProviderPoolDispatchError(
+          `provider pool dispatch failed (${leaseResult.reason || "unknown"})`,
+          "provider_pool_no_dispatchable_candidate",
+        );
+      }
+      const sanitizedAttemptUrl = sanitizeRequestLinkUrl(attemptUpstreamUrl);
+      if (requestTracking.request_link_entry && sanitizedAttemptUrl) {
+        requestTracking.request_link_entry.url = sanitizedAttemptUrl;
+        requestTracking.request_link_entry.updated_at = new Date().toISOString();
+      }
       const upstreamFetchStartedAtMs = Date.now();
       if (
         pendingRetryDispatch?.latencyGuard.expireTotalDeadlineIfNeeded({
@@ -17914,23 +25153,10 @@ async function proxyRequest(runtime, req, res) {
         requestTracking.total_deadline_at_ms =
           upstreamFetchStartedAtMs + config.latency_guard.total_timeout_ms;
       }
-      if (requestTracking.client_disconnect_signal?.aborted) {
-        pendingRetryDispatch = null;
-        if (retryDispatch) {
-          handlePendingRetryClientDisconnect(retryDispatch);
-        } else {
-          handleInitialClientDisconnectBeforeDispatch({
-            modelContext,
-            reasoningSample,
-            structureAccumulator,
-          });
-        }
-        return;
-      }
-      const upstreamResponseOutcomePromise = fetch(upstreamUrl, {
+      const upstreamResponseOutcomePromise = fetch(attemptUpstreamUrl, {
         method: req.method,
         headers: upstreamHeaders,
-        body: requestBody.length > 0 ? requestBody : undefined,
+        body: attemptRequestBody.length > 0 ? attemptRequestBody : undefined,
         signal: abortController.signal,
       }).then(
         (response) => ({
@@ -17993,12 +25219,71 @@ async function proxyRequest(runtime, req, res) {
       if (upstreamResponseOutcome.error) {
         throw upstreamResponseOutcome.error;
       }
-      const upstreamResponse = upstreamResponseOutcome.response;
+      let upstreamResponse = upstreamResponseOutcome.response;
       reasoningSample.upstream_headers_at_ms = upstreamResponseOutcome.headersAtMs;
       reasoningSample.upstream_headers_at = toIsoStringOrNull(
         reasoningSample.upstream_headers_at_ms,
       );
       reasoningSample.upstream_http_status = upstreamResponse.status;
+      if (providerPoolLease) {
+        upstreamResponse = await redactProviderPoolUpstreamResponse(
+          upstreamResponse,
+          providerPoolLease.accountConfig,
+        );
+      }
+
+      if (
+        providerPoolLease &&
+        upstreamResponse.status >= 400 &&
+        canSwitchProviderPoolCandidate(providerPoolRuntimeForLease, providerPoolLease)
+      ) {
+        const switchBody = Buffer.from(await upstreamResponse.arrayBuffer());
+        const switchPayload = isJsonContentType(upstreamResponse.headers.get("content-type"))
+          ? parseJsonSafely(switchBody)
+          : null;
+        const switchPolicy = classifyUpstreamErrorPolicy(
+          config,
+          upstreamResponse,
+          switchPayload,
+          switchBody,
+        );
+        providerPoolHealthRecorder?.recordResponse({
+          status: upstreamResponse.status,
+          payload: switchPayload,
+          upstreamPolicy: switchPolicy,
+          headers: upstreamResponse.headers,
+        });
+        if (
+          !isProviderPoolSwitchableResponse(
+            upstreamResponse.status,
+            switchPayload,
+            switchPolicy,
+          ) ||
+          !canSwitchProviderPoolCandidate(providerPoolRuntimeForLease, providerPoolLease)
+        ) {
+          upstreamResponse = new Response(switchBody, {
+            status: upstreamResponse.status,
+            statusText: upstreamResponse.statusText,
+            headers: upstreamResponse.headers,
+          });
+        } else {
+          const switchError = new Error(`upstream returned HTTP ${upstreamResponse.status}`);
+          switchError.name = "UpstreamHttpError";
+          switchError.code = `http_${upstreamResponse.status}`;
+          switchError.errorType = "upstream_http_error";
+          recordProviderPoolSwitch(providerPoolLease);
+          totalRetryAttemptsUsed = attemptIndex + 1;
+          completeReasoningBehaviorSample({
+            runtime,
+            sample: reasoningSample,
+            structure: structureAccumulator,
+            modelContext,
+            finalAction: "provider_switch_internal_retry",
+            failureSummary: buildFailureSummary(switchError),
+          });
+          continue;
+        }
+      }
 
       const upstreamContentType = upstreamResponse.headers.get("content-type");
       const responseIsStream =
@@ -18009,13 +25294,26 @@ async function proxyRequest(runtime, req, res) {
         );
 
       if (!shouldInspect) {
-        const body = Buffer.from(await upstreamResponse.arrayBuffer());
+        const bypassAffinityStreamRead =
+          responseIsStream && providerPoolAffinityContext
+            ? await readProviderPoolAffinityBypassStream(upstreamResponse, {
+                discoveryEnabled: providerPoolAffinityContext.mode === "discover",
+                isStateNotFoundPayload: isCurrentProviderPoolAffinityStateNotFound,
+              })
+            : null;
+        const body = bypassAffinityStreamRead
+          ? bypassAffinityStreamRead.body
+          : Buffer.from(await upstreamResponse.arrayBuffer());
+        let parsed = null;
+        let affinityStateNotFoundPayload =
+          bypassAffinityStreamRead?.stateNotFoundPayload || null;
+        let affinitySseSignals = null;
         if (body.length > 0) {
           reasoningSample.final_chunk_at_ms = Date.now();
           reasoningSample.final_chunk_at = toIsoStringOrNull(reasoningSample.final_chunk_at_ms);
         }
         if (isJsonContentType(upstreamResponse.headers.get("content-type"))) {
-          const parsed = parseJsonSafely(body);
+          parsed = parseJsonSafely(body);
           if (parsed) {
             applyPayloadModelSignals(modelContext, parsed, { fromFinalResponse: true });
             applyParsedUsageToReasoningSample(reasoningSample, parsed);
@@ -18026,15 +25324,83 @@ async function proxyRequest(runtime, req, res) {
             }
           }
         }
+        if (isCurrentProviderPoolAffinityStateNotFound(parsed)) {
+          affinityStateNotFoundPayload = parsed;
+        }
+        if (responseIsStream && providerPoolAffinityContext) {
+          const affinitySseState = createSseInspectionState(true);
+          const affinityPayloads = parseSsePayloads(affinitySseState, body);
+          affinityPayloads.push(...flushSsePayloads(affinitySseState, {
+            endOfStream: true,
+          }));
+          const affinitySseTerminalState = createResponsesSseTerminalState();
+          for (const payload of affinityPayloads) {
+            applyPayloadModelSignals(modelContext, payload, {
+              fromStream: true,
+              fromFinalResponse: payload?.type === "response.completed",
+            });
+            applyParsedUsageToReasoningSample(reasoningSample, payload);
+            applyStructureSignalsFromPayload(payload, structureAccumulator, {
+              fromStream: true,
+            });
+            observeResponsesSseTerminalPayload(affinitySseTerminalState, payload);
+            if (
+              !affinityStateNotFoundPayload &&
+              bypassAffinityStreamRead?.discoveryOpen !== false &&
+              isCurrentProviderPoolAffinityStateNotFound(payload)
+            ) {
+              affinityStateNotFoundPayload = payload;
+            }
+          }
+          affinitySseSignals = {
+            terminalState: affinitySseTerminalState,
+            inspectionState: affinitySseState,
+          };
+        }
+        const affinitySuccess = responseIsStream
+          ? isCleanSuccessfulResponsesSse({
+              status: upstreamResponse.status,
+              terminalState: affinitySseSignals?.terminalState,
+              inspectionState: affinitySseSignals?.inspectionState,
+              clientAborted: requestTracking.client_disconnect_signal?.aborted,
+            })
+          : isSuccessfulResponsesNonStreamPayload(parsed);
+        if (!affinityStateNotFoundPayload) {
+          providerPoolHealthRecorder?.recordResponse({
+            status: upstreamResponse.status,
+            payload: parsed,
+            upstreamPolicy: classifyUpstreamErrorPolicy(
+              config,
+              upstreamResponse,
+              parsed,
+              body,
+            ),
+            headers: upstreamResponse.headers,
+            successfulResponse:
+              responseIsStream && isResponsesPath(pathname) ? affinitySuccess : null,
+          });
+        }
+        if (affinityStateNotFoundPayload) {
+          advanceProviderPoolAffinityDiscovery(affinityStateNotFoundPayload);
+          continue;
+        }
         finalizeModelInsights(
           runtime.monitor,
           pathname,
           modelContext,
-          upstreamResponse.status >= 400 && isJsonContentType(upstreamResponse.headers.get("content-type"))
-            ? parseJsonSafely(body)
-            : null,
+          upstreamResponse.status >= 400 ? parsed : null,
         );
-        copyHeadersToClient(upstreamResponse.headers, res);
+        if (
+          affinitySuccess &&
+          upstreamResponse.status >= 200 &&
+          upstreamResponse.status < 300 &&
+          !requestTracking.client_disconnect_signal?.aborted
+        ) {
+          commitCurrentProviderPoolAffinitySuccess(modelContext.responseId);
+        }
+        copyHeadersToClient(upstreamResponse.headers, res, {
+          stripSetCookie: Boolean(providerPoolLease),
+        });
         res.writeHead(upstreamResponse.status);
         markReasoningSampleClientHeadersSent(reasoningSample);
         if (body.length > 0) {
@@ -18068,6 +25434,33 @@ async function proxyRequest(runtime, req, res) {
             res,
             abortController,
             latencyGuard,
+            onProviderPoolUpstreamOutcome: (outcome) =>
+              providerPoolHealthRecorder?.recordResponse(outcome),
+            onProviderPoolTransportFailure: () =>
+              providerPoolHealthRecorder?.recordTransportFailure(),
+            canProviderPoolSwitch: (outcome = null) =>
+              Boolean(
+                providerPoolLease &&
+                canSwitchProviderPoolCandidate(
+                  providerPoolRuntimeForLease,
+                  providerPoolLease,
+                ) &&
+                (
+                  !outcome ||
+                  isProviderPoolSwitchableResponse(
+                    outcome.status,
+                    outcome.payload,
+                    outcome.upstreamPolicy,
+                  )
+                )
+              ),
+            isProviderPoolAffinityStateNotFoundPayload:
+              isCurrentProviderPoolAffinityStateNotFound,
+            providerPoolAffinityDiscovery:
+              providerPoolAffinityContext?.mode === "discover",
+            onProviderPoolAffinitySuccess:
+              commitCurrentProviderPoolAffinitySuccess,
+            stripProviderPoolSetCookie: Boolean(providerPoolLease),
           })
         : await handleNonStreaming({
             runtime,
@@ -18082,11 +25475,43 @@ async function proxyRequest(runtime, req, res) {
             upstreamResponse,
             res,
             latencyGuard,
+            onProviderPoolUpstreamOutcome: (outcome) =>
+              providerPoolHealthRecorder?.recordResponse(outcome),
+            isProviderPoolAffinityStateNotFoundPayload:
+              isCurrentProviderPoolAffinityStateNotFound,
+            onProviderPoolAffinitySuccess:
+              commitCurrentProviderPoolAffinitySuccess,
+            stripProviderPoolSetCookie: Boolean(providerPoolLease),
           });
+
+      if (handlerResult?.affinityDiscoveryNext) {
+        advanceProviderPoolAffinityDiscovery(handlerResult.errorPayload);
+        continue;
+      }
+
+      if (handlerResult?.providerSwitch) {
+        const switchError = handlerResult.error || new Error("upstream stream requested provider switch");
+        switchError.name ||= "UpstreamStreamError";
+        switchError.code ||= "upstream_stream_failure";
+        switchError.errorType ||= "upstream_stream_error";
+        recordProviderPoolSwitch(providerPoolLease);
+        totalRetryAttemptsUsed = attemptIndex + 1;
+        completeReasoningBehaviorSample({
+          runtime,
+          sample: reasoningSample,
+          structure: structureAccumulator,
+          modelContext,
+          finalAction: "provider_switch_internal_retry",
+          failureSummary: buildFailureSummary(switchError, handlerResult.errorPayload),
+        });
+        continue;
+      }
 
       if (handlerResult?.policyRetry) {
         const retryDecisionFinishedAtMs = Date.now();
         const retryDecisionLatestLogSeq = runtime.monitor.next_log_seq - 1;
+        releaseProviderPoolLeaseForAttempt();
+        markRequestLinkPhase(requestTracking.request_link_entry, "retry_waiting");
         const delayCompleted = await waitForRetryDelay(
           handlerResult.retryDelayMs,
           abortController.signal,
@@ -18166,6 +25591,7 @@ async function proxyRequest(runtime, req, res) {
           reasoningSample,
           structureAccumulator,
         };
+        resetProviderSwitchRound();
         continue;
       }
 
@@ -18177,6 +25603,8 @@ async function proxyRequest(runtime, req, res) {
         requestBody = handlerResult.requestBody;
         requestJson = handlerResult.requestJson;
         requestTracking.requestJson = requestJson;
+        immutableAttemptRequestJson = cloneJsonValue(requestJson);
+        immutableAttemptRequestBody = Buffer.from(requestBody);
         requestTracking.strip_encrypted_reasoning_response = true;
         pendingRetryDispatch = {
           kind: "continuation_recovery",
@@ -18192,6 +25620,7 @@ async function proxyRequest(runtime, req, res) {
           reasoningSample,
           structureAccumulator,
         };
+        resetProviderSwitchRound();
         continue;
       }
 
@@ -18210,11 +25639,19 @@ async function proxyRequest(runtime, req, res) {
           reasoningSample,
           structureAccumulator,
         };
+        resetProviderSwitchRound();
         continue;
       }
       return;
     } catch (error) {
-      const transportFailure = isRetryableUpstreamFetchError(error);
+      const providerPoolStreamTermination = Boolean(
+        providerPoolLease &&
+        reasoningSample.upstream_headers_at_ms &&
+        !latencyGuard?.timeoutPhase &&
+        isExpectedStreamTermination(error),
+      );
+      const transportFailure =
+        isRetryableUpstreamFetchError(error) || providerPoolStreamTermination;
       if (requestTracking.client_disconnect_signal?.aborted) {
         runtime.monitor.failed_proxy_request_count += 1;
         setRequestTrackingOutcome(requestTracking, "client_disconnected");
@@ -18267,9 +25704,30 @@ async function proxyRequest(runtime, req, res) {
             structureAccumulator,
             transportFailure,
           };
+          resetProviderSwitchRound();
           continue;
         }
         return;
+      }
+      if (transportFailure) {
+        providerPoolHealthRecorder?.recordTransportFailure();
+      }
+      if (
+        transportFailure &&
+        providerPoolLease &&
+        canSwitchProviderPoolCandidate(providerPoolRuntimeForLease, providerPoolLease)
+      ) {
+        recordProviderPoolSwitch(providerPoolLease);
+        totalRetryAttemptsUsed = attemptIndex + 1;
+        completeReasoningBehaviorSample({
+          runtime,
+          sample: reasoningSample,
+          structure: structureAccumulator,
+          modelContext,
+          finalAction: "provider_switch_internal_retry",
+          failureSummary: buildFailureSummary(error),
+        });
+        continue;
       }
       if (transportFailure && shouldInspect) {
         const upstreamPolicy = buildTransportUpstreamUnavailablePolicy(config);
@@ -18321,6 +25779,8 @@ async function proxyRequest(runtime, req, res) {
         reasoningSample.retry_budget_remaining = retryState.remaining;
 
         if (canPolicyRetry) {
+          releaseProviderPoolLeaseForAttempt();
+          markRequestLinkPhase(requestTracking.request_link_entry, "retry_waiting");
           const delayCompleted = await waitForRetryDelay(
             retryDelay.retryDelayMs,
             abortController.signal,
@@ -18376,6 +25836,7 @@ async function proxyRequest(runtime, req, res) {
             reasoningSample,
           );
           pendingRetryDispatch = transportPendingRetry;
+          resetProviderSwitchRound();
           continue;
         }
 
@@ -18406,6 +25867,7 @@ async function proxyRequest(runtime, req, res) {
       recordReasoningBehaviorSample(runtime, reasoningSample);
       throw error;
     } finally {
+      releaseProviderPoolLeaseForAttempt();
       latencyGuard?.clear();
       requestTracking.client_disconnect_signal?.removeEventListener(
         "abort",
@@ -18415,6 +25877,35 @@ async function proxyRequest(runtime, req, res) {
         recordActiveProxyRequestEnd(runtime.monitor, pathname);
       }
     }
+    }
+  } finally {
+    if (providerPoolAffinityBindingLease) {
+      try {
+        providerPoolAffinityBindingLease.release();
+      } catch {
+        try {
+          runtime.logger("[provider-pool-affinity] phase=request_release code=release_failed");
+        } catch {
+          // affinity lease 清理失败不能覆盖请求终态。
+        }
+      }
+      providerPoolAffinityBindingLease = null;
+    }
+    if (runtime.providerPoolHealthRuntime && requestTracking.gateway_request_id) {
+      try {
+        releaseProviderPoolHealthRequest(
+          runtime.providerPoolHealthRuntime,
+          requestTracking.gateway_request_id,
+        );
+      } catch {
+        try {
+          runtime.logger("[provider-pool-health] phase=request_release code=record_failed");
+        } catch {
+          // 健康清理失败不能覆盖请求终态。
+        }
+      }
+    }
+    releaseProxyExecutionSlot(runtime, executionLease);
   }
 }
 
@@ -18428,10 +25919,31 @@ async function main() {
   if (args.log) {
     await mkdir(path.dirname(args.log), { recursive: true });
   }
-  const logger = createLogger(args.log, createMonitorRecorder(monitor));
+  const logger = createLogger(
+    args.log,
+    createMonitorRecorder(monitor),
+    config.observability.logs,
+  );
+  const providerPoolSharedState = createProviderPoolSharedState();
+  const providerPoolRuntime = config.provider_pool?.enabled
+    ? createProviderPoolRuntime(config.provider_pool, {
+        configRevision: config.config_revision,
+        sharedState: providerPoolSharedState,
+      })
+    : null;
+  const providerPoolAffinityStore = createProviderPoolAffinityStore(
+    config.provider_pool?.stateful_affinity || {},
+  );
   const runtime = {
     config,
     configPath,
+    config_update_queue: Promise.resolve(),
+    providerPoolSharedState,
+    providerPoolRuntime,
+    providerPoolHealthRuntime: null,
+    providerPoolHealthTimer: null,
+    providerPoolAffinityStore,
+    providerPoolAffinityTimer: null,
     logPath: args.log || null,
     logger,
     monitor,
@@ -18441,13 +25953,40 @@ async function main() {
     probeMonitor,
     paths: buildRuntimePaths(configPath, args.log || null),
     localConfigModelCache: null,
+    localConfigModelCacheLoaded: false,
+    stateCache: { value: null, loaded_at_ms: 0, promise: null },
+    inflight_request_count: 0,
+    requestConcurrency: createRequestConcurrencyState(),
     server: null,
     probeTimer: null,
+    shutting_down: false,
+    shutdown_promise: null,
   };
+  createGatewayProviderPoolHealthRuntime(runtime);
+  scheduleProviderPoolAffinityCleanup(runtime);
+  const handleShutdownSignal = () => {
+    requestGatewayShutdown(runtime, 0);
+  };
+  process.on("SIGINT", handleShutdownSignal);
+  process.on("SIGTERM", handleShutdownSignal);
   await loadInterceptErrorStore(runtime);
 
   const server = http.createServer(async (req, res) => {
     try {
+      if (runtime.shutting_down) {
+        res.writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+          connection: "close",
+        });
+        res.end(JSON.stringify({
+          error: {
+            message: "gateway is shutting down",
+            type: "codex_retry_gateway_error",
+            code: "gateway_shutting_down",
+          },
+        }));
+        return;
+      }
       await proxyRequest(runtime, req, res);
     } catch (error) {
       if (req.__codexRetryGatewayProxyTracked && !req.__codexRetryGatewayProxyOutcome) {

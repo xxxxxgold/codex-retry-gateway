@@ -1,8 +1,95 @@
 {
+  "config_schema_version": 2,
+  "config_revision": 1,
   "listen_host": "127.0.0.1",
   "listen_port": 4610,
   "upstream_base_url": "https://api.openai.com",
   "request_body_limit_bytes": 104857600,
+  "max_concurrent_requests_enabled": true,
+  "max_concurrent_requests": 15,
+  "provider_pool": {
+    "enabled": false,
+    "max_queued_requests": 100,
+    "upstream_fetch_concurrency": {
+      "enabled": true,
+      "limit": 15
+    },
+    "selection": {
+      "mode": "priority_overflow",
+      "max_provider_switches_per_round": 2,
+      "max_provider_switches_per_request": 8
+    },
+    "model_routing": {
+      "enabled": false
+    },
+    "cooldown": {
+      "enabled": true,
+      "default_429_ms": 60000,
+      "all_accounts_429_window_ms": 60000,
+      "capacity_ms": 30000,
+      "model_error_ms": 300000,
+      "retry_after_min_ms": 1000,
+      "retry_after_max_ms": 900000
+    },
+    "circuit_breaker": {
+      "enabled": true,
+      "transport_failure_threshold": 2,
+      "transport_window_ms": 30000,
+      "http_5xx_failure_threshold": 3,
+      "http_5xx_window_ms": 60000,
+      "open_base_ms": 30000,
+      "open_max_ms": 300000,
+      "half_open_max_probes": 1,
+      "recovery_successes_per_step": 3,
+      "recovery_weight_steps_bps": [2500, 5000, 7500, 10000]
+    },
+    "stateful_affinity": {
+      "enabled": true,
+      "max_entries": 50000,
+      "idle_ttl_ms": 86400000,
+      "cleanup_interval_ms": 60000,
+      "miss_policy": "discover_and_bind",
+      "preserve_previous_response_id": true
+    },
+    "providers": [
+      {
+        "id": "provider-a",
+        "name": "Provider A",
+        "enabled": true,
+        "base_url": "https://api.example.com/v1",
+        "priority": 10,
+        "weight": 3,
+        "max_concurrency": 8,
+        "state_namespace": "provider-a-project-x",
+        "cooldown_mode": "inherit",
+        "circuit_breaker_mode": "inherit",
+        "responses_state_not_found_codes": ["previous_response_not_found"],
+        "model_routing": {
+          "unmapped_policy": "passthrough",
+          "routes": [
+            {
+              "id": "sol-to-terra",
+              "requested_model": "gpt-5.6-sol",
+              "routed_model": "gpt-5.6-terra"
+            }
+          ]
+        },
+        "accounts": [
+          {
+            "id": "provider-a-account-1",
+            "name": "Account 1",
+            "enabled": true,
+            "max_concurrency": 4,
+            "state_scope_id": "provider-a-project-x",
+            "credential": {
+              "type": "bearer",
+              "api_key": "REPLACE_WITH_PROVIDER_API_KEY"
+            }
+          }
+        ]
+      }
+    ]
+  },
   "endpoints": ["/responses", "/chat/completions", "/v1/responses", "/v1/chat/completions"],
   "intercept_rule_mode": "reasoning_tokens",
   "reasoning_match_mode": "formula_518n_minus_2",
@@ -13,36 +100,36 @@
   "non_stream_status_code": 502,
   "guard_retry_attempts": 5,
   "capacity_error_action": "retry_then_pass_through",
-  "http_429_action": "pass_through",
+  "http_429_action": "retry_then_pass_through",
   "capacity_retry": {
     "enabled": true,
-    "max_retries": 5,
-    "interval_ms": 1000
+    "max_retries": 36000,
+    "interval_ms": 30000
   },
   "http_429_retry": {
-    "enabled": false,
-    "max_retries": 3,
-    "interval_ms": 1000
+    "enabled": true,
+    "max_retries": 36000,
+    "interval_ms": 30000
   },
   "upstream_unavailable_retry": {
-    "enabled": false,
-    "max_retries": 3,
-    "interval_ms": 1000
+    "enabled": true,
+    "max_retries": 36000,
+    "interval_ms": 30000
   },
   "http_4xx_retry": {
-    "enabled": false,
-    "max_retries": 3,
-    "interval_ms": 1000
+    "enabled": true,
+    "max_retries": 36000,
+    "interval_ms": 30000
   },
   "http_5xx_retry": {
-    "enabled": false,
-    "max_retries": 3,
-    "interval_ms": 1000
+    "enabled": true,
+    "max_retries": 36000,
+    "interval_ms": 30000
   },
   "error_message_retry": {
-    "enabled": false,
-    "max_retries": 3,
-    "interval_ms": 1000
+    "enabled": true,
+    "max_retries": 10,
+    "interval_ms": 30000
   },
   "latency_guard": {
     "enabled": false,
@@ -78,6 +165,28 @@
     "long_context": {
       "enabled": true,
       "target_input_tokens": 460000
+    }
+  },
+  "observability": {
+    "persistence_mode": "lightweight",
+    "analytics": {
+      "flush_sample_threshold": 100,
+      "flush_byte_threshold": 33554432,
+      "flush_max_delay_ms": 10000,
+      "memory_limit_bytes": 67108864
+    },
+    "intercept_errors": {
+      "flush_record_threshold": 20,
+      "flush_byte_threshold": 1048576,
+      "flush_max_delay_ms": 2000,
+      "memory_limit_bytes": 16777216
+    },
+    "logs": {
+      "max_file_bytes": 52428800,
+      "retention_max_bytes": 209715200,
+      "queue_max_bytes": 4194304,
+      "flush_byte_threshold": 65536,
+      "flush_max_delay_ms": 500
     }
   }
 }

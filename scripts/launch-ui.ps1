@@ -11,6 +11,201 @@ Set-StrictMode -Version Latest
 
 . (Join-Path $PSScriptRoot "common.ps1")
 
+function Test-SameGatewayPath {
+  param(
+    [string]$Left,
+    [string]$Right
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) {
+    return $false
+  }
+  try {
+    return [System.StringComparer]::OrdinalIgnoreCase.Equals(
+      [System.IO.Path]::GetFullPath($Left),
+      [System.IO.Path]::GetFullPath($Right)
+    )
+  } catch {
+    return $false
+  }
+}
+
+function Test-GatewayJsonInteger {
+  param($Value)
+
+  return (
+    $Value -is [byte] -or
+    $Value -is [int16] -or
+    $Value -is [int32] -or
+    $Value -is [int64] -or
+    (
+      $Value -is [double] -and
+      -not [double]::IsNaN([double]$Value) -and
+      -not [double]::IsInfinity([double]$Value) -and
+      [math]::Truncate([double]$Value) -eq [double]$Value
+    )
+  )
+}
+
+function Get-RehydratedGatewayRawConfig {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$GatewayBaseUrl,
+    [Parameter(Mandatory = $true)]
+    [int]$ProcessId,
+    [Parameter(Mandatory = $true)]
+    $Paths
+  )
+
+  if (-not (Test-ProcessAlive -ProcessId $ProcessId)) {
+    throw "Gateway raw config recovery requires a live verified PID."
+  }
+  $normalizedGatewayBaseUrl = $GatewayBaseUrl.TrimEnd("/")
+  if ([string]::IsNullOrWhiteSpace($normalizedGatewayBaseUrl)) {
+    throw "Gateway raw config recovery requires a valid gateway base URL."
+  }
+
+  $statusResponse = Invoke-WebRequest `
+    -Uri ($normalizedGatewayBaseUrl + "/__codex_retry_gateway/api/status") `
+    -UseBasicParsing `
+    -TimeoutSec 2
+  if ($statusResponse.StatusCode -lt 200 -or $statusResponse.StatusCode -ge 300) {
+    throw "Gateway status rejected raw config recovery with HTTP $($statusResponse.StatusCode)."
+  }
+  $status = $statusResponse.Content | ConvertFrom-Json
+  $statusProcessId = Get-OptionalPropertyValue -Object $status -Name "process_id"
+  $publicConfig = Get-OptionalPropertyValue -Object $status -Name "config"
+  $statusPaths = Get-OptionalPropertyValue -Object $status -Name "paths"
+  $publicProviderPool = Get-OptionalPropertyValue -Object $publicConfig -Name "provider_pool"
+  $revisionValue = Get-OptionalPropertyValue -Object $publicConfig -Name "config_revision"
+  $publicGatewayBaseUrl = Get-GatewayBaseUrlFromConfig -GatewayConfig $publicConfig
+  $expectedListen = if ($publicConfig) {
+    "{0}:{1}" -f ([string]$publicConfig.listen_host), ([string]$publicConfig.listen_port)
+  } else {
+    ""
+  }
+  if (
+    $null -eq $publicConfig -or
+    $null -eq $publicProviderPool -or
+    -not (Test-GatewayJsonInteger -Value $revisionValue) -or
+    [long]$revisionValue -lt 1 -or
+    [int]$statusProcessId -ne $ProcessId -or
+    ([string](Get-OptionalPropertyValue -Object $status -Name "listen")) -cne $expectedListen -or
+    $publicGatewayBaseUrl.TrimEnd("/") -cne $normalizedGatewayBaseUrl -or
+    $null -eq $statusPaths -or
+    -not (Test-SameGatewayPath -Left ([string](Get-OptionalPropertyValue -Object $statusPaths -Name "config_path")) -Right $Paths.ConfigPath) -or
+    -not (Test-SameGatewayPath -Left ([string](Get-OptionalPropertyValue -Object $statusPaths -Name "state_path")) -Right $Paths.StatePath) -or
+    -not (Test-SameGatewayPath -Left ([string](Get-OptionalPropertyValue -Object $statusPaths -Name "state_root")) -Right $Paths.StateRoot) -or
+    -not (Test-SameGatewayPath -Left ([string](Get-OptionalPropertyValue -Object $statusPaths -Name "log_path")) -Right $Paths.LogPath)
+  ) {
+    throw "Gateway status identity did not match the requested raw config recovery target."
+  }
+
+  $healthPath = [string](Get-OptionalPropertyValue `
+    -Object $publicConfig `
+    -Name "health_path" `
+    -DefaultValue "/__codex_retry_gateway/health")
+  $healthResponse = Invoke-WebRequest `
+    -Uri ($normalizedGatewayBaseUrl + $healthPath) `
+    -UseBasicParsing `
+    -TimeoutSec 2
+  if ($healthResponse.StatusCode -lt 200 -or $healthResponse.StatusCode -ge 300) {
+    throw "Gateway health rejected raw config recovery with HTTP $($healthResponse.StatusCode)."
+  }
+  $health = $healthResponse.Content | ConvertFrom-Json
+  if (
+    [int](Get-OptionalPropertyValue -Object $health -Name "process_id") -ne $ProcessId -or
+    ([string](Get-OptionalPropertyValue -Object $health -Name "listen")) -cne $expectedListen -or
+    ([string](Get-OptionalPropertyValue -Object $health -Name "upstream_base_url")) -cne ([string]$publicConfig.upstream_base_url)
+  ) {
+    throw "Gateway health identity did not match the verified status snapshot."
+  }
+
+  $credentialOperations = @()
+  $providersProperty = $publicProviderPool.PSObject.Properties["providers"]
+  $publicProviders = if ($null -eq $providersProperty) { @() } else { @($providersProperty.Value) }
+  foreach ($provider in $publicProviders) {
+    $accountsProperty = $provider.PSObject.Properties["accounts"]
+    $publicAccounts = if ($null -eq $accountsProperty) { @() } else { @($accountsProperty.Value) }
+    foreach ($account in $publicAccounts) {
+      $credentialOperations += [ordered]@{
+        provider_id = [string]$provider.id
+        account_id  = [string]$account.id
+        op          = "keep"
+      }
+    }
+  }
+
+  $expectedRevision = [long]$revisionValue
+  $saveBody = [ordered]@{
+    expected_revision = $expectedRevision
+    provider_pool     = $publicProviderPool
+    credential_ops    = $credentialOperations
+  } | ConvertTo-Json -Depth 100 -Compress
+  $saveResponse = Invoke-WebRequest `
+    -Uri ($normalizedGatewayBaseUrl + "/__codex_retry_gateway/api/config") `
+    -Method Post `
+    -ContentType "application/json; charset=utf-8" `
+    -Body ([System.Text.Encoding]::UTF8.GetBytes($saveBody)) `
+    -UseBasicParsing `
+    -TimeoutSec 2
+  if ($saveResponse.StatusCode -lt 200 -or $saveResponse.StatusCode -ge 300) {
+    throw "Gateway rejected raw config recovery with HTTP $($saveResponse.StatusCode)."
+  }
+  $savePayload = $saveResponse.Content | ConvertFrom-Json
+  $savedPublicConfig = Get-OptionalPropertyValue -Object $savePayload -Name "config"
+  if (
+    $null -eq $savedPublicConfig -or
+    [long](Get-OptionalPropertyValue -Object $savedPublicConfig -Name "config_revision") -ne $expectedRevision + 1
+  ) {
+    throw "Gateway raw config recovery response returned an unexpected revision."
+  }
+
+  try {
+    $rawContent = [System.IO.File]::ReadAllText($Paths.ConfigPath, [System.Text.Encoding]::UTF8)
+    $rawConfig = $rawContent | ConvertFrom-Json
+  } catch {
+    throw "Gateway raw config could not be re-read from disk after live recovery."
+  }
+  if (
+    $null -eq $rawConfig -or
+    [long](Get-OptionalPropertyValue -Object $rawConfig -Name "config_revision") -ne $expectedRevision + 1 -or
+    $rawContent -match '"credential_(?:configured|preview)"\s*:'
+  ) {
+    throw "Gateway raw config did not satisfy the live recovery contract."
+  }
+
+  $rawProviderPool = Get-OptionalPropertyValue -Object $rawConfig -Name "provider_pool"
+  $rawProvidersProperty = if ($rawProviderPool) { $rawProviderPool.PSObject.Properties["providers"] } else { $null }
+  $rawProviders = if ($null -eq $rawProvidersProperty) { @() } else { @($rawProvidersProperty.Value) }
+  foreach ($publicProvider in $publicProviders) {
+    $rawProvider = @($rawProviders | Where-Object { [string]$_.id -ceq [string]$publicProvider.id })
+    if ($rawProvider.Count -ne 1) {
+      throw "Gateway raw provider pool identity changed during recovery."
+    }
+    $publicAccountsProperty = $publicProvider.PSObject.Properties["accounts"]
+    $providerAccounts = if ($null -eq $publicAccountsProperty) { @() } else { @($publicAccountsProperty.Value) }
+    $rawAccountsProperty = $rawProvider[0].PSObject.Properties["accounts"]
+    $rawAccounts = if ($null -eq $rawAccountsProperty) { @() } else { @($rawAccountsProperty.Value) }
+    foreach ($publicAccount in $providerAccounts) {
+      $rawAccount = @($rawAccounts | Where-Object { [string]$_.id -ceq [string]$publicAccount.id })
+      if ($rawAccount.Count -ne 1) {
+        throw "Gateway raw account identity changed during recovery."
+      }
+      $credentialConfigured = [bool](Get-OptionalPropertyValue `
+        -Object $publicAccount `
+        -Name "credential_configured" `
+        -DefaultValue $false)
+      $rawCredential = Get-OptionalPropertyValue -Object $rawAccount[0] -Name "credential"
+      $rawApiKey = [string](Get-OptionalPropertyValue -Object $rawCredential -Name "api_key")
+      if ($credentialConfigured -ne (-not [string]::IsNullOrWhiteSpace($rawApiKey))) {
+        throw "Gateway raw credential state did not match the public snapshot after recovery."
+      }
+    }
+  }
+  return $rawConfig
+}
+
 $paths = Get-GatewayStatePaths -StateRoot $StateRoot
 Ensure-Directory -Path $paths.StateRoot
 Ensure-Directory -Path $paths.ConfigDir
@@ -40,24 +235,10 @@ if ($null -eq $existingGatewayConfig -and $installIdentityMatches -and (Test-Pat
     $null -ne $gatewayBaseUrlProperty -and
     -not [string]::IsNullOrWhiteSpace([string]$gatewayBaseUrlProperty.Value)
   ) {
-    try {
-      $runtimeStatusResponse = Invoke-WebRequest `
-        -Uri (([string]$gatewayBaseUrlProperty.Value).TrimEnd("/") + "/__codex_retry_gateway/api/status") `
-        -UseBasicParsing `
-        -TimeoutSec 2
-      $runtimeStatus = $runtimeStatusResponse.Content | ConvertFrom-Json
-      $runtimeProcessIdProperty = $runtimeStatus.PSObject.Properties["process_id"]
-      $runtimeConfigProperty = $runtimeStatus.PSObject.Properties["config"]
-      if (
-        $null -ne $runtimeProcessIdProperty -and
-        [int]$runtimeProcessIdProperty.Value -eq $runtimePid -and
-        $null -ne $runtimeConfigProperty
-      ) {
-        $existingGatewayConfig = $runtimeConfigProperty.Value
-      }
-    } catch {
-      $existingGatewayConfig = $null
-    }
+    $existingGatewayConfig = Get-RehydratedGatewayRawConfig `
+      -GatewayBaseUrl ([string]$gatewayBaseUrlProperty.Value) `
+      -ProcessId $runtimePid `
+      -Paths $paths
   }
 }
 $originalBaseUrl = if ($existingState -and -not [string]::IsNullOrWhiteSpace([string]$existingState.original_base_url)) {
@@ -86,7 +267,7 @@ if (-not $canReuseExistingInstall) {
   $mode = "reuse"
   $previousCodexConfigContent = Get-Content -LiteralPath $CodexConfigPath -Raw
   $previousGatewayConfigContent = if (Test-Path -LiteralPath $paths.ConfigPath) { Get-Content -LiteralPath $paths.ConfigPath -Raw } else { $null }
-  $previousGatewayRuntimeConfigContent = ($existingGatewayConfig | ConvertTo-Json -Depth 20) + "`n"
+  $previousGatewayRuntimeConfigContent = ($existingGatewayConfig | ConvertTo-Json -Depth 100) + "`n"
   $previousStateContent = if (Test-Path -LiteralPath $paths.StatePath) { Get-Content -LiteralPath $paths.StatePath -Raw } else { $null }
   $providerConfigWritten = $false
   $gatewayConfigWritten = $false
@@ -105,7 +286,13 @@ if (-not $canReuseExistingInstall) {
   $recoveryBackupCreated = $false
 
   try {
-    $reusableGatewayConfig = $existingGatewayConfig | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+    $reusableGatewayConfig = $existingGatewayConfig | ConvertTo-Json -Depth 100 | ConvertFrom-Json
+    $hasCapacityRetry = $null -ne $reusableGatewayConfig.PSObject.Properties["capacity_retry"]
+    $hasLegacyCapacityPolicy =
+      $null -ne $reusableGatewayConfig.PSObject.Properties["capacity_error_action"] -or
+      $null -ne $reusableGatewayConfig.PSObject.Properties["retry_upstream_capacity_errors"]
+    $hasHttp429Retry = $null -ne $reusableGatewayConfig.PSObject.Properties["http_429_retry"]
+    $hasLegacyHttp429Policy = $null -ne $reusableGatewayConfig.PSObject.Properties["http_429_action"]
     $reusableGatewayConfig.listen_host = $ListenHost
     $reusableGatewayConfig.listen_port = $ListenPort
     if ([string]::IsNullOrWhiteSpace([string]$reusableGatewayConfig.health_path)) {
@@ -176,35 +363,45 @@ if (-not $canReuseExistingInstall) {
     }
     $http429Action = Normalize-UpstreamErrorAction `
       -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "http_429_action") `
-      -DefaultValue "pass_through"
+      -DefaultValue "retry_then_pass_through"
     if ($null -eq $reusableGatewayConfig.PSObject.Properties["http_429_action"]) {
       $reusableGatewayConfig | Add-Member -NotePropertyName "http_429_action" -NotePropertyValue $http429Action
     } else {
       $reusableGatewayConfig.http_429_action = $http429Action
     }
-    $capacityRetry = if ($null -eq $reusableGatewayConfig.PSObject.Properties["capacity_retry"]) {
+    $capacityRetry = if ($hasCapacityRetry) {
+      Normalize-RetryPolicy `
+        -Value $reusableGatewayConfig.capacity_retry `
+        -DefaultEnabled $true `
+        -DefaultMaxRetries 36000 `
+        -DefaultIntervalMs 30000
+    } elseif ($hasLegacyCapacityPolicy) {
       New-LegacyRetryPolicy `
         -Action $capacityErrorAction `
         -GuardRetryAttempts ([long]$reusableGatewayConfig.guard_retry_attempts) `
         -DefaultEnabled $true `
-        -DefaultMaxRetries 5
+        -DefaultMaxRetries 36000 `
+        -DefaultIntervalMs 30000
     } else {
       Normalize-RetryPolicy `
-        -Value $reusableGatewayConfig.capacity_retry `
+        -Value $null `
         -DefaultEnabled $true `
-        -DefaultMaxRetries 5
+        -DefaultMaxRetries 36000 `
+        -DefaultIntervalMs 30000
     }
     if ($null -eq $reusableGatewayConfig.PSObject.Properties["capacity_retry"]) {
       $reusableGatewayConfig | Add-Member -NotePropertyName "capacity_retry" -NotePropertyValue $capacityRetry
     } else {
       $reusableGatewayConfig.capacity_retry = $capacityRetry
     }
-    $http429Retry = if ($null -eq $reusableGatewayConfig.PSObject.Properties["http_429_retry"]) {
+    $http429Retry = if ($hasHttp429Retry) {
+      Normalize-RetryPolicy -Value $reusableGatewayConfig.http_429_retry
+    } elseif ($hasLegacyHttp429Policy) {
       New-LegacyRetryPolicy `
         -Action $http429Action `
         -GuardRetryAttempts ([long]$reusableGatewayConfig.guard_retry_attempts)
     } else {
-      Normalize-RetryPolicy -Value $reusableGatewayConfig.http_429_retry
+      Normalize-RetryPolicy -Value $null
     }
     if ($null -eq $reusableGatewayConfig.PSObject.Properties["http_429_retry"]) {
       $reusableGatewayConfig | Add-Member -NotePropertyName "http_429_retry" -NotePropertyValue $http429Retry
@@ -229,7 +426,7 @@ if (-not $canReuseExistingInstall) {
     } else {
       $reusableGatewayConfig.http_5xx_retry = $http5xxRetry
     }
-    $errorMessageRetry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "error_message_retry")
+    $errorMessageRetry = Normalize-RetryPolicy -Value (Get-OptionalPropertyValue -Object $reusableGatewayConfig -Name "error_message_retry") -DefaultEnabled $true -DefaultMaxRetries 10 -DefaultIntervalMs 30000
     if ($null -eq $reusableGatewayConfig.PSObject.Properties["error_message_retry"]) {
       $reusableGatewayConfig | Add-Member -NotePropertyName "error_message_retry" -NotePropertyValue $errorMessageRetry
     } else {
@@ -251,6 +448,51 @@ if (-not $canReuseExistingInstall) {
       } else {
         $reusableGatewayConfig.request_body_limit_bytes = 104857600
       }
+    }
+    # 缺失或 JSON null 属性在读取时直接落为非空默认，避免 StrictMode 读取空命令输出的未赋值变量。
+    $existingMaxConcurrentRequestsEnabled = Get-OptionalPropertyValue `
+      -Object $reusableGatewayConfig `
+      -Name "max_concurrent_requests_enabled" `
+      -DefaultValue $true
+    $maxConcurrentRequestsEnabled = if ($existingMaxConcurrentRequestsEnabled -is [bool]) {
+      $existingMaxConcurrentRequestsEnabled
+    } else {
+      $true
+    }
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["max_concurrent_requests_enabled"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "max_concurrent_requests_enabled" -NotePropertyValue $maxConcurrentRequestsEnabled
+    } else {
+      $reusableGatewayConfig.max_concurrent_requests_enabled = $maxConcurrentRequestsEnabled
+    }
+    $existingMaxConcurrentRequests = Get-OptionalPropertyValue `
+      -Object $reusableGatewayConfig `
+      -Name "max_concurrent_requests" `
+      -DefaultValue 15
+    $isMaxConcurrentRequestsInteger = (
+      $existingMaxConcurrentRequests -is [byte] -or
+      $existingMaxConcurrentRequests -is [int16] -or
+      $existingMaxConcurrentRequests -is [int32] -or
+      $existingMaxConcurrentRequests -is [int64] -or
+      (
+        $existingMaxConcurrentRequests -is [double] -and
+        -not [double]::IsNaN([double]$existingMaxConcurrentRequests) -and
+        -not [double]::IsInfinity([double]$existingMaxConcurrentRequests) -and
+        [math]::Truncate([double]$existingMaxConcurrentRequests) -eq [double]$existingMaxConcurrentRequests
+      )
+    )
+    $maxConcurrentRequests = if (
+      $isMaxConcurrentRequestsInteger -and
+      $existingMaxConcurrentRequests -ge 1 -and
+      $existingMaxConcurrentRequests -le 64
+    ) {
+      [int]$existingMaxConcurrentRequests
+    } else {
+      15
+    }
+    if ($null -eq $reusableGatewayConfig.PSObject.Properties["max_concurrent_requests"]) {
+      $reusableGatewayConfig | Add-Member -NotePropertyName "max_concurrent_requests" -NotePropertyValue $maxConcurrentRequests
+    } else {
+      $reusableGatewayConfig.max_concurrent_requests = $maxConcurrentRequests
     }
     if (
       [string]$reusableGatewayConfig.intercept_rule_mode -ne "none" -and

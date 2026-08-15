@@ -11,11 +11,16 @@ export const DEFAULT_CODEX_CONFIG_PATH = path.join(os.homedir(), ".codex", "conf
 export const DEFAULT_LISTEN_HOST = "127.0.0.1";
 export const DEFAULT_LISTEN_PORT = 4610;
 export const DEFAULT_HEALTH_PATH = "/__codex_retry_gateway/health";
+const STATUS_API_PATH = "/__codex_retry_gateway/api/status";
+const CONFIG_API_PATH = "/__codex_retry_gateway/api/config";
 const INTERCEPT_ERRORS_API_PATH = "/__codex_retry_gateway/api/intercept-errors";
 const STOP_INTERCEPT_WRITE_DRAIN_TIMEOUT_MS = 2500;
 const STOP_INTERCEPT_WRITE_POLL_INTERVAL_MS = 50;
 export const DEFAULT_REQUEST_BODY_LIMIT_BYTES = 100 * 1024 * 1024;
 export const LEGACY_REQUEST_BODY_LIMIT_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MAX_CONCURRENT_REQUESTS = 15;
+export const MIN_MAX_CONCURRENT_REQUESTS = 1;
+export const MAX_MAX_CONCURRENT_REQUESTS = 64;
 export const DEFAULT_INTERCEPT_RULE_MODE = "reasoning_tokens";
 export const FINAL_ONLY_HIGH_XHIGH_INTERCEPT_RULE_MODE = "final_answer_only_high_xhigh";
 export const NONE_INTERCEPT_RULE_MODE = "none";
@@ -40,7 +45,7 @@ const UPSTREAM_ERROR_ACTIONS = new Set([
 ]);
 const FIRST_PROGRESS_ACTIONS = new Set(["return_502", "retry_then_502"]);
 const DEFAULT_CAPACITY_ERROR_ACTION = "retry_then_pass_through";
-const DEFAULT_HTTP_429_ACTION = "pass_through";
+const DEFAULT_HTTP_429_ACTION = "retry_then_pass_through";
 const DEFAULT_LATENCY_GUARD = {
   enabled: false,
   first_progress_timeout_ms: 0,
@@ -48,24 +53,24 @@ const DEFAULT_LATENCY_GUARD = {
   total_timeout_ms: 0,
 };
 const DEFAULT_RETRY_POLICY = {
-  enabled: false,
-  max_retries: 3,
-  interval_ms: 1000,
+  enabled: true,
+  max_retries: 36000,
+  interval_ms: 30000,
 };
 const DEFAULT_CAPACITY_RETRY = {
   enabled: true,
-  max_retries: 5,
-  interval_ms: 1000,
+  max_retries: 36000,
+  interval_ms: 30000,
 };
 const DEFAULT_HTTP_429_RETRY = {
-  enabled: false,
-  max_retries: 3,
-  interval_ms: 1000,
+  enabled: true,
+  max_retries: 36000,
+  interval_ms: 30000,
 };
 const DEFAULT_ERROR_MESSAGE_RETRY = {
-  enabled: false,
-  max_retries: 3,
-  interval_ms: 1000,
+  enabled: true,
+  max_retries: 10,
+  interval_ms: 30000,
 };
 
 function escapeRegExp(value) {
@@ -257,6 +262,19 @@ export function normalizeRequestBodyLimitBytes(value, fallback = DEFAULT_REQUEST
   return normalized === LEGACY_REQUEST_BODY_LIMIT_BYTES ? DEFAULT_REQUEST_BODY_LIMIT_BYTES : normalized;
 }
 
+// 安装/复用只保留合法 JSON 配置值，旧字段缺失或非法时落显式默认值。
+function normalizeMaxConcurrentRequestsEnabled(value, fallback = true) {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function normalizeMaxConcurrentRequests(value, fallback = DEFAULT_MAX_CONCURRENT_REQUESTS) {
+  return Number.isSafeInteger(value) &&
+    value >= MIN_MAX_CONCURRENT_REQUESTS &&
+    value <= MAX_MAX_CONCURRENT_REQUESTS
+    ? value
+    : fallback;
+}
+
 export async function writeUtf8File(targetPath, content) {
   const parent = path.dirname(targetPath);
   if (parent && parent !== ".") {
@@ -333,8 +351,13 @@ async function readLiveGatewayPid(pidPath) {
     return null;
   }
   const raw = (await readFile(pidPath, "utf8")).trim();
-  const processId = Number.parseInt(raw, 10);
-  return Number.isInteger(processId) && isProcessAlive(processId) ? processId : null;
+  const processId = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  return Number.isSafeInteger(processId) &&
+    processId > 0 &&
+    processId <= 2_147_483_647 &&
+    isProcessAlive(processId)
+    ? processId
+    : null;
 }
 
 async function isGatewayHealthy(gatewayConfig, expectedProcessId = null, timeoutMs = 1500) {
@@ -429,6 +452,184 @@ async function readGatewayRuntimeConfig(baseUrl, expectedProcessId, timeoutMs = 
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function normalizeGatewayBaseUrlForIdentity(value) {
+  try {
+    const parsed = new URL(`${value}`);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function pathsReferToSameFile(left, right) {
+  if (!left || !right) {
+    return false;
+  }
+  const normalizedLeft = path.resolve(`${left}`);
+  const normalizedRight = path.resolve(`${right}`);
+  return process.platform === "win32"
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+async function fetchGatewayJson(url, options = {}, timeoutMs = 2000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new Error("Gateway management API returned invalid JSON.");
+    }
+    return { response, payload };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function buildKeepCredentialOperations(publicProviderPool) {
+  const operations = [];
+  for (const provider of publicProviderPool?.providers || []) {
+    for (const account of provider.accounts || []) {
+      operations.push({
+        provider_id: provider.id,
+        account_id: account.id,
+        op: "keep",
+      });
+    }
+  }
+  return operations;
+}
+
+function projectRawProviderPool(rawProviderPool) {
+  const projected = cloneJsonValue(rawProviderPool || {});
+  for (const provider of projected.providers || []) {
+    for (const account of provider.accounts || []) {
+      const apiKey = account.credential?.api_key;
+      delete account.credential;
+      account.credential_configured = typeof apiKey === "string" && apiKey.length > 0;
+      account.credential_preview = account.credential_configured
+        ? `****${apiKey.slice(-4).padStart(4, "*")}`
+        : null;
+    }
+  }
+  return projected;
+}
+
+function validateRehydratedRawConfig(rawConfig, rawContent, publicConfig, expectedRevision) {
+  if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
+    throw new Error("Gateway raw config could not be read after live rehydration.");
+  }
+  if (rawConfig.config_revision !== expectedRevision + 1) {
+    throw new Error("Gateway raw config revision did not advance exactly once during rehydration.");
+  }
+  if (/"credential_(?:configured|preview)"\s*:/.test(rawContent)) {
+    throw new Error("Gateway raw config contains public credential projection fields.");
+  }
+  if (!jsonValuesEqual(projectRawProviderPool(rawConfig.provider_pool), publicConfig.provider_pool)) {
+    throw new Error("Gateway raw provider pool did not match the verified public snapshot after rehydration.");
+  }
+}
+
+async function rehydrateGatewayRawConfig({
+  baseUrl,
+  expectedProcessId,
+  paths,
+  timeoutMs = 2000,
+}) {
+  if (!Number.isSafeInteger(expectedProcessId) || !isProcessAlive(expectedProcessId)) {
+    throw new Error("Gateway raw config recovery requires a live verified PID.");
+  }
+  const normalizedBaseUrl = normalizeGatewayBaseUrlForIdentity(baseUrl);
+  if (!normalizedBaseUrl) {
+    throw new Error("Gateway raw config recovery requires a valid gateway base URL.");
+  }
+
+  const { response: statusResponse, payload: status } = await fetchGatewayJson(
+    `${normalizedBaseUrl}${STATUS_API_PATH}`,
+    { cache: "no-store" },
+    timeoutMs,
+  );
+  if (!statusResponse.ok) {
+    throw new Error(`Gateway status rejected raw config recovery with HTTP ${statusResponse.status}.`);
+  }
+  const publicConfig = status?.config;
+  const expectedListen = publicConfig
+    ? `${publicConfig.listen_host}:${publicConfig.listen_port}`
+    : "";
+  if (
+    status?.ok !== true ||
+    Number(status?.process_id) !== expectedProcessId ||
+    !publicConfig ||
+    typeof publicConfig !== "object" ||
+    Array.isArray(publicConfig) ||
+    !Number.isSafeInteger(publicConfig.config_revision) ||
+    publicConfig.config_revision < 1 ||
+    !publicConfig.provider_pool ||
+    normalizeGatewayBaseUrlForIdentity(getGatewayBaseUrlFromConfig(publicConfig)) !== normalizedBaseUrl ||
+    status.listen !== expectedListen ||
+    !pathsReferToSameFile(status?.paths?.config_path, paths.configPath) ||
+    !pathsReferToSameFile(status?.paths?.state_path, paths.statePath) ||
+    !pathsReferToSameFile(status?.paths?.state_root, paths.stateRoot) ||
+    !pathsReferToSameFile(status?.paths?.log_path, paths.logPath)
+  ) {
+    throw new Error("Gateway status identity did not match the requested raw config recovery target.");
+  }
+
+  const healthPath = `${publicConfig.health_path || DEFAULT_HEALTH_PATH}`;
+  const { response: healthResponse, payload: health } = await fetchGatewayJson(
+    `${normalizedBaseUrl}${healthPath}`,
+    { cache: "no-store" },
+    timeoutMs,
+  );
+  if (
+    !healthResponse.ok ||
+    health?.ok !== true ||
+    Number(health?.process_id) !== expectedProcessId ||
+    health?.listen !== expectedListen ||
+    `${health?.upstream_base_url || ""}` !== `${publicConfig.upstream_base_url || ""}`
+  ) {
+    throw new Error("Gateway health identity did not match the verified status snapshot.");
+  }
+
+  const expectedRevision = publicConfig.config_revision;
+  const { response: saveResponse, payload: savePayload } = await fetchGatewayJson(
+    `${normalizedBaseUrl}${CONFIG_API_PATH}`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        expected_revision: expectedRevision,
+        provider_pool: publicConfig.provider_pool,
+        credential_ops: buildKeepCredentialOperations(publicConfig.provider_pool),
+      }),
+    },
+    timeoutMs,
+  );
+  if (!saveResponse.ok) {
+    throw new Error(`Gateway rejected raw config recovery with HTTP ${saveResponse.status}.`);
+  }
+  if (savePayload?.config?.config_revision !== expectedRevision + 1) {
+    throw new Error("Gateway raw config recovery response returned an unexpected revision.");
+  }
+
+  let rawContent;
+  let rawConfig;
+  try {
+    rawContent = await readFile(paths.configPath, "utf8");
+    rawConfig = JSON.parse(rawContent);
+  } catch {
+    throw new Error("Gateway raw config could not be re-read from disk after live recovery.");
+  }
+  validateRehydratedRawConfig(rawConfig, rawContent, publicConfig, expectedRevision);
+  return rawConfig;
 }
 
 function createUniqueBackupPath(backupDir) {
@@ -626,8 +827,14 @@ export async function stopGateway({
     return quiet ? null : "Gateway PID file was empty and has been removed.";
   }
 
-  const gatewayPid = Number.parseInt(pidRaw, 10);
-  if (Number.isInteger(gatewayPid) && isProcessAlive(gatewayPid)) {
+  const parsedGatewayPid = /^\d+$/.test(pidRaw) ? Number(pidRaw) : Number.NaN;
+  if (!Number.isSafeInteger(parsedGatewayPid) || parsedGatewayPid <= 0 || parsedGatewayPid > 2_147_483_647) {
+    await rm(paths.pidPath, { force: true });
+    return quiet ? null : "Gateway PID file was invalid and has been removed.";
+  }
+
+  const gatewayPid = parsedGatewayPid;
+  if (isProcessAlive(gatewayPid)) {
     let gatewayConfig = expectedGatewayConfig || await readJsonFile(paths.configPath);
     if (!gatewayConfig) {
       const state = await readJsonFile(paths.statePath);
@@ -876,11 +1083,19 @@ async function applyInstallForCurrentProvider({
     : existingGatewayConfig?.http_429_action !== undefined
       ? buildLegacyRetryPolicy(http429Action, guardRetryAttempts, DEFAULT_HTTP_429_RETRY)
       : { ...DEFAULT_HTTP_429_RETRY };
+  // 已有磁盘配置是 raw 真源；安装器只覆盖自己负责的字段，保留凭据和未来扩展。
   const gatewayConfig = {
+    ...(existingGatewayConfig ? cloneJsonValue(existingGatewayConfig) : {}),
     listen_host: listenHost,
     listen_port: listenPort,
     upstream_base_url: originalBaseUrl,
     request_body_limit_bytes: normalizeRequestBodyLimitBytes(existingGatewayConfig?.request_body_limit_bytes),
+    max_concurrent_requests_enabled: normalizeMaxConcurrentRequestsEnabled(
+      existingGatewayConfig?.max_concurrent_requests_enabled,
+    ),
+    max_concurrent_requests: normalizeMaxConcurrentRequests(
+      existingGatewayConfig?.max_concurrent_requests,
+    ),
     endpoints: mergedEndpoints,
     intercept_rule_mode: legacyContinuationRuleMode
       ? DEFAULT_INTERCEPT_RULE_MODE
@@ -1047,10 +1262,13 @@ export async function launchUi({
     installStateMatchesProvider(existingState, providerContext.providerName, codexConfigPath)
   ) {
     const gatewayProcessId = await readLiveGatewayPid(paths.pidPath);
-    existingGatewayConfig = await readGatewayRuntimeConfig(
-      existingState?.gateway_base_url,
-      gatewayProcessId,
-    );
+    if (gatewayProcessId !== null) {
+      existingGatewayConfig = await rehydrateGatewayRawConfig({
+        baseUrl: existingState?.gateway_base_url,
+        expectedProcessId: gatewayProcessId,
+        paths,
+      });
+    }
   }
   const originalBaseUrl =
     existingState?.original_base_url
@@ -1092,6 +1310,12 @@ export async function launchUi({
 
     try {
       const reusableGatewayConfig = cloneJsonValue(existingGatewayConfig);
+      const hasCapacityRetry = reusableGatewayConfig.capacity_retry !== undefined;
+      const hasLegacyCapacityPolicy =
+        reusableGatewayConfig.capacity_error_action !== undefined ||
+        reusableGatewayConfig.retry_upstream_capacity_errors !== undefined;
+      const hasHttp429Retry = reusableGatewayConfig.http_429_retry !== undefined;
+      const hasLegacyHttp429Policy = reusableGatewayConfig.http_429_action !== undefined;
       reusableGatewayConfig.listen_host = listenHost;
       reusableGatewayConfig.listen_port = listenPort;
       if (!reusableGatewayConfig.health_path) {
@@ -1143,20 +1367,24 @@ export async function launchUi({
         reusableGatewayConfig.http_429_action,
         DEFAULT_HTTP_429_ACTION,
       );
-      reusableGatewayConfig.capacity_retry = reusableGatewayConfig.capacity_retry === undefined
-        ? buildLegacyRetryPolicy(
+      reusableGatewayConfig.capacity_retry = hasCapacityRetry
+        ? normalizeRetryPolicy(reusableGatewayConfig.capacity_retry, DEFAULT_CAPACITY_RETRY)
+        : hasLegacyCapacityPolicy
+          ? buildLegacyRetryPolicy(
             reusableGatewayConfig.capacity_error_action,
             reusableGatewayConfig.guard_retry_attempts,
             DEFAULT_CAPACITY_RETRY,
           )
-        : normalizeRetryPolicy(reusableGatewayConfig.capacity_retry, DEFAULT_CAPACITY_RETRY);
-      reusableGatewayConfig.http_429_retry = reusableGatewayConfig.http_429_retry === undefined
-        ? buildLegacyRetryPolicy(
+          : { ...DEFAULT_CAPACITY_RETRY };
+      reusableGatewayConfig.http_429_retry = hasHttp429Retry
+        ? normalizeRetryPolicy(reusableGatewayConfig.http_429_retry, DEFAULT_HTTP_429_RETRY)
+        : hasLegacyHttp429Policy
+          ? buildLegacyRetryPolicy(
             reusableGatewayConfig.http_429_action,
             reusableGatewayConfig.guard_retry_attempts,
             DEFAULT_HTTP_429_RETRY,
           )
-        : normalizeRetryPolicy(reusableGatewayConfig.http_429_retry, DEFAULT_HTTP_429_RETRY);
+          : { ...DEFAULT_HTTP_429_RETRY };
       reusableGatewayConfig.upstream_unavailable_retry = normalizeRetryPolicy(
         reusableGatewayConfig.upstream_unavailable_retry,
       );
@@ -1175,6 +1403,12 @@ export async function launchUi({
       );
       reusableGatewayConfig.request_body_limit_bytes = normalizeRequestBodyLimitBytes(
         reusableGatewayConfig.request_body_limit_bytes,
+      );
+      reusableGatewayConfig.max_concurrent_requests_enabled = normalizeMaxConcurrentRequestsEnabled(
+        reusableGatewayConfig.max_concurrent_requests_enabled,
+      );
+      reusableGatewayConfig.max_concurrent_requests = normalizeMaxConcurrentRequests(
+        reusableGatewayConfig.max_concurrent_requests,
       );
       if (
         reusableGatewayConfig.intercept_rule_mode !== NONE_INTERCEPT_RULE_MODE &&

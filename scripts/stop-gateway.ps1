@@ -13,7 +13,7 @@ if (-not (Test-Path -LiteralPath $paths.PidPath)) {
   if (-not $Quiet) {
     Write-Output "No running gateway PID file was found."
   }
-  exit 0
+  return
 }
 
 $pidRaw = (Get-Content -LiteralPath $paths.PidPath -Raw).Trim()
@@ -22,10 +22,18 @@ if (-not $pidRaw) {
   if (-not $Quiet) {
     Write-Output "Gateway PID file was empty and has been removed."
   }
-  exit 0
+  return
 }
 
-$gatewayPid = [int]$pidRaw
+$gatewayPid = 0
+if (-not [int]::TryParse($pidRaw, [ref]$gatewayPid) -or $gatewayPid -le 0) {
+  Remove-Item -LiteralPath $paths.PidPath -Force
+  if (-not $Quiet) {
+    Write-Output "Gateway PID file was invalid and has been removed."
+  }
+  return
+}
+
 if (Test-ProcessAlive -ProcessId $gatewayPid) {
   $gatewayConfig = Read-JsonFile -Path $paths.ConfigPath
   if ($null -eq $gatewayConfig) {

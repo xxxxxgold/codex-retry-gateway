@@ -63,6 +63,12 @@ macOS / Linux:
 Windows:
 
 ```powershell
+.\start.cmd
+```
+
+PowerShell 直接入口：
+
+```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\launch-ui.ps1
 ```
 
@@ -72,7 +78,7 @@ macOS / Linux:
 bash ./scripts/launch-ui.sh
 ```
 
-这个脚本是默认入口，执行后会自动完成：
+Windows 根入口由 `start.cmd` / `stop.cmd` 组成；两个 CMD 使用同一模板选择 PowerShell、传递退出码，并分别调用 `scripts\one-click-gateway.ps1 -Action Start|Stop`。一键控制器只负责缺失安装状态的安全恢复和动作分派，正常生命周期仍委托 `launch-ui.ps1` / `restore-codex-config.ps1`。启动动作会自动完成：
 
 - 第一次运行时：
   - 备份当前用户目录下的 Codex `config.toml`
@@ -88,7 +94,9 @@ bash ./scripts/launch-ui.sh
   - 手工 install 与一键 launch 共用同一套接管恢复控制面；直接 start 即使未指定 restart，也会先验证 PID 身份
   - gateway 停止或 PID 对应实例不健康时才重新拉起；配置需要迁移时才重启加载新配置
   - `config.json` 丢失但旧 gateway 仍健康时，从已验证进程的状态接口恢复运行时配置；迁移失败会恢复文件原始存在性和旧健康实例
+  - `state.json` 丢失但 Codex 仍指向 gateway 时，一键控制器只在当前 provider、磁盘 upstream、同 provider 备份、health/status 进程身份及 config/state/log 路径全部一致时重建标准 state；PID 文件同时丢失时可从已绑定 runtime 恢复 PID。任一证据不一致都会拒绝，不猜 upstream、不误杀进程
   - stop/restore 在 `config.json` 丢失时会通过 state 地址重新绑定 PID；空、死亡或无效 PID 会清理，只有“PID 仍存活但无法证明属于 gateway”时才保留 PID/state 并拒绝误杀
+  - 已验证身份的普通 stop 会在终止前最多等待 `2500ms`，让拦截错误的 `pending_write` 正常落盘；接口不可用、持久化 degraded 或等待超时时仍按 best-effort 停止，异常终止不承诺最后一轮记录零丢失
   - 新进程只有在 health 返回自己的 `process_id` 时才算启动成功；其它进程返回 HTTP 200 也不会误判
   - 新 child 从 PID 写入开始就进入 start 的清理事务；PID 写入、存活检查或 health 验证失败时直接终止，并且只有确认退出后才删除仍属于该 child 的 PID 文件，不依赖上层 stop 补救
   - 恢复 Codex 原设置前会确认备份路径是普通文件，目录或失效路径不会先停止 gateway
@@ -104,7 +112,7 @@ http://127.0.0.1:4610/__codex_retry_gateway/ui
 如果你只想启动、不自动开浏览器：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\launch-ui.ps1 -NoOpen
+.\start.cmd -NoOpen
 ```
 
 ```bash
@@ -116,9 +124,7 @@ bash ./scripts/launch-ui.sh --no-open
 - Windows 参数：
   - `-CodexConfigPath`
   - `-StateRoot`
-  - `-ListenHost`
-  - `-ListenPort`
-  - `-NoOpen`
+  - 启动专用：`-ListenHost`、`-ListenPort`、`-NoOpen`
 - macOS / Linux 参数：
   - `--codex-config-path`
   - `--state-root`
@@ -165,6 +171,12 @@ bash ./scripts/install-for-current-provider.sh
 Windows:
 
 ```powershell
+.\stop.cmd
+```
+
+PowerShell 直接入口：
+
+```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\restore-codex-config.ps1
 ```
 
@@ -189,7 +201,7 @@ bash ./scripts/restore-codex-config.sh
 http://127.0.0.1:4610/__codex_retry_gateway/ui
 ```
 
-> **安全边界**：管理页以及 status、logs、request-links、config、analytics、probe、import/export、restore API 当前都没有认证、授权、Origin/CSRF 校验或 CSP。只允许在可信单用户环境监听 loopback；不要使用 `0.0.0.0` / `::`、端口映射、反向代理、隧道或远程转发暴露。状态接口会返回真实 upstream 和本机绝对路径，请求详情还会返回有界但未脱敏的请求/响应正文预览，因此管理面整体必须按敏感数据处理。当前两个模型/探针表格还有未修复的动态 `innerHTML` 注入风险，详见项目真源和 `err.md`。
+> **安全边界**：管理读取 API 仍没有认证或授权，页面也没有 CSP。管理写操作现在要求请求来自 loopback peer；浏览器携带 `Origin` 时还必须精确匹配当前 loopback host/port，CLI 未携带 `Origin` 时仍可调用，因此这不是完整的身份认证或通用 CSRF 防护。只允许在可信单用户环境监听 loopback；不要使用 `0.0.0.0` / `::`、端口映射、反向代理、隧道或远程转发暴露。状态接口会返回真实 upstream 和本机绝对路径，请求详情还会返回有界、预览层未做通用字段级二次脱敏的请求/响应正文，因此管理面整体必须按敏感数据处理；Pool 最终响应中的所选 account credential 会在进入预览层前先被替换。当前两个模型/探针表格还有未修复的动态 `innerHTML` 注入风险，详见项目真源和 `err.md`。
 
 页面里可以直接做这几件事：
 
@@ -199,10 +211,11 @@ http://127.0.0.1:4610/__codex_retry_gateway/ui
   - 代理请求总数
   - 被检查响应总数
   - 当前规则命中总数
-  - 实际拦截总数
-  - 实际拦截占比
+  - 降智拦截总数
+  - 降智拦截占比
   - 流式 / 非流式规则命中次数
-  - 流式 / 非流式实际拦截次数
+  - 流式 / 非流式降智拦截次数
+  - 流式 / 非流式重试拦截次数
   - 续写次数
   - 续写成功率
 - 看模型家族一致性统计
@@ -240,7 +253,15 @@ http://127.0.0.1:4610/__codex_retry_gateway/ui
 - 分别设置 Capacity、HTTP 429、HTTP 502/503 上游不可用、其它 4xx、其它 5xx 和结构化 `error.message` 的启用开关、最大重试次数和固定间隔
 - 独立开启响应超时保护，并设置首个有效输出阈值、总耗时阈值和首 progress 超时动作
 - 开关 `log_match`
-- 动态查看进程内最多 100 条代理请求，并按“正在请求 / 成功 / 失败”分表展示生命周期、拦截结果、HTTP、attempt/retry、input/cached input/cache creation/reasoning/output/total Token、输出 TPS 与耗时。正在请求的条目在滚动淘汰和 `1-100` 显示条数内优先保留；只有最终客户端 HTTP 2xx/3xx 记为成功，透传 429/5xx 仍记为失败。标题旁的“当前并发”与三表使用同一次 request-links 快照，表示当前 active 外层请求数；status 中按上游 attempt 维护的 active 指标只保留在运行统计说明中，不覆盖请求表。点击请求可查看最近 25 次 attempt，以及客户端原始请求和最终实际返回内容的进程内预览。管理 API 保留上游总输入口径；列表与详情的“输入”显示为总输入扣除缓存输入后的非缓存输入，缓存输入和缓存创建分别显示，列表中缺失的 Token 子字段不会输出占位段。每侧正文最多保留 `64 KiB`，详情会格式化普通 JSON 与 SSE `data:` 中的 JSON；正文不做字段脱敏，超长或二进制内容会明确标记。链接会移除 userinfo/hash，并把常见敏感查询参数值替换为 `REDACTED`
+- 开关请求并发上限，并设置 `max_concurrent_requests` 的有效范围 `1..64`；默认开启、默认上限 `15`
+- 在“正在请求”下方按页查看“排队中”请求的 FIFO 位置、等待时长和入队时间；关闭上限后页面显示“不限”并立即放行既有 waiter
+- 热添加、编辑、启用、禁用或删除 provider/account，设置 priority、weight、provider/account 并发、状态域、精确模型路由和 write-only Bearer 密钥操作
+- 在 `priority_overflow` 与 `weighted_share` 之间切换；设置全局真实 fetch 并发、每轮/每请求切换预算，以及 `1..100` 的 admission waiter 上限
+- 独立开关 cooldown、circuit breaker、模型路由和 Responses affinity，查看 provider/account/route 的 inflight、排队、cooldown、breaker、half-open、恢复和 draining 状态
+- 按精确 provider/account/route scope 立即解除 cooldown 或 breaker；解除只进入单探针 half-open，不提供默认“全部解除”
+- provider-pool 草稿保存使用 `config_revision` CAS；revision 冲突会保留本地草稿，只有显式刷新才接受外部胜出配置，账号密钥输入在成功保存后立即清空
+- 动态查看进程内当前保留的全部代理请求（安全上限仍为最近 100 条），并按“正在请求 / 成功 / 失败”分表展示生命周期、拦截结果、HTTP、attempt/retry、input/cached input/cache creation/reasoning/output/total Token、输出 TPS 与耗时。管理页不再提供或持久化额外的“显示条数”筛选；正在请求的条目在 100 条滚动淘汰时优先保留。三表把 `reasoning_tokens` 显示为“推理Token”，并在请求主单元显示从 `x-codex-turn-metadata` 或请求 `metadata` 提取的有界 session 标识；详情同时显示完整 session/turn。只有最终客户端 HTTP 2xx/3xx 记为成功，透传 429/5xx 仍记为失败。标题旁的“当前并发”与三表使用同一次 request-links 快照，表示当前 active 外层请求数；status 中按上游 attempt 维护的 active 指标只保留在运行统计说明中，不覆盖请求表。点击请求可查看最近 25 次 attempt，以及客户端原始请求和最终实际返回内容的进程内预览。管理 API 保留上游总输入口径；列表与详情的“输入”显示为总输入扣除缓存输入后的非缓存输入，缓存输入和缓存创建分别显示，列表中缺失的 Token 子字段不会输出占位段。每侧正文最多保留 `64 KiB`，详情会格式化普通 JSON 与 SSE `data:` 中的 JSON；截断 JSON 会在有界词法扫描成功时继续按结构换行，但不会补造缺失的闭合字符。截断时页面同时显示“已保留字节数 / 原始总字节数”；“传输已结束”只说明请求或响应已经收完，不代表预览没有截断。预览构建层不做通用字段级二次脱敏，`redacted=false` 也只描述这一层；Pool 最终响应在写给客户端前已经替换所选 account credential，Responses 安全路径的 `encrypted_content` 剥离仍独立生效。超长或二进制内容会明确标记。链接会移除 userinfo/hash，并把常见敏感查询参数值替换为 `REDACTED`
+- “拦截报错”按 Codex `session_id` 聚合同一会话的真实上游拦截 attempt；无法识别 session 时按 `gateway_request_id` 隔离，不会把不同未知会话合并。展开会话组后，含上游策略错误预览的记录可点“查看返回”，查看 gateway 实际接管的该次上游 JSON 或 SSE 错误前缀。该预览最多保留 `64 KiB`、标记原始字节数/截断/传输结束状态；预览构建层不再二次脱敏，但 Pool attempt 的所选 account credential 已在进入 parser、policy、health、request-link、拦截错误和客户端写出前被替换。该内容仅针对真实 fetch 已开始且被 gateway 接管的错误响应；不会保存请求正文、正常回答、Authorization、Cookie、完整 turn metadata、headers、stack 或不受控的 `failure_summary.message`。错误快照持久化到状态目录，启动、写入和每次查询前都会按 `[当前时间-7天, 当前时间+5分钟]` 滚动裁剪，并仅保留全局最新 2000 条；5 分钟未来容差用于本机时钟偏差，远未来记录不会挤占当前配额。启动只读取普通且不超过 `16 MiB` 的原始快照，JSON 中原始 records 最多 4000 条，超限以空 degraded store 继续服务。持久化 I/O 异常只会把页面标记为 degraded，不会改变代理、重试或 SSE 语义
 - 动态查看当前 gateway 的实时日志
 - 一键恢复 Codex 原设置
 
@@ -255,7 +276,7 @@ Issue #11 收口说明：
 
 - 历史版本增加了 `retry_upstream_capacity_errors` 布尔开关；该字段现在只保留为旧配置兼容入口。
 - 新配置以 `capacity_retry` 和 `http_429_retry` 对象为真源；旧 `capacity_error_action`、`http_429_action` 及 Capacity 布尔字段仅保留给旧配置/API 兼容，并从新管理页隐藏。
-- 六组策略的预算互相独立；除 Capacity 默认开启外，其余分类默认关闭，只有显式开启后才会重试。
+- 六组策略的预算互相独立且默认全部开启；Capacity、HTTP 429、HTTP 502/503、其它 4xx、其它 5xx 默认各重试 `36000` 次，结构化 `error.message` 默认重试 `10` 次，固定间隔均为 `30000ms`。
 - PR 合并后可关闭 GitHub Issue #11：`https://github.com/nonononull/codex-retry-gateway/issues/11`。
 
 Issue #26 收口说明：
@@ -273,12 +294,13 @@ Issue #26 收口说明：
 - 日常恢复优先用 UI；`restore-codex-config.ps1` 作为脚本级应急回滚入口保留
 - UI 恢复不会再额外拉起恢复子进程，而是由当前 gateway 直接完成恢复并退出
 - 统计口径默认按“本次 gateway 启动以来”累计
-- 当前规则命中总数表示命中当前拦截规则的次数，不等于实际拦截次数；默认规则模式是 `reasoning_tokens`，命中值默认来自完整 `518*n - 2` 公式，也可切回手动 `reasoning_equals`；切到 `final_answer_only_high_xhigh` 后则按 high/xhigh 的 final answer only 结构计数并排除普通 `reasoning_tokens=0`；`none` 不产生 reasoning 规则命中，但仍完整采集；`stream_action=continuation_recovery` 只改变流式命中后的处理动作，不改变规则命中口径
-- 实际拦截占比 = 实际拦截总数 / 被检查响应总数
-- 关闭某一类拦截后，该类命中仍会继续计入规则命中与模型一致性观测，但不会计入实际拦截
+- 当前规则命中总数表示命中当前 reasoning 拦截规则的次数，不等于降智拦截次数；默认规则模式是 `reasoning_tokens`，命中值默认来自完整 `518*n - 2` 公式，也可切回手动 `reasoning_equals`；切到 `final_answer_only_high_xhigh` 后则按 high/xhigh 的 final answer only 结构计数并排除普通 `reasoning_tokens=0`；`none` 不产生 reasoning 规则命中，但仍完整采集；`stream_action=continuation_recovery` 只改变流式命中后的处理动作，不改变规则命中口径
+- 降智拦截占比 = reasoning 规则实际拦截次数 / 被检查响应总数；六组错误重试策略、响应超时和检查上限不会进入该分子
+- 流式 / 非流式重试拦截只统计六组错误重试策略吞掉重试或改写为 502 的真实上游响应；transport `fetch failed` 没有可拦截响应，不计入这两个卡片
+- 关闭某一类 reasoning 拦截后，该类命中仍会继续计入规则命中与模型一致性观测，但不会计入降智拦截
 - `guard_retry_attempts` 是 reasoning 普通重试、Responses 续写恢复和首个有效输出超时的共享内部追加尝试预算；六组错误策略不消耗该预算
 - 运行状态里的“续写次数”表示本次 gateway 启动以来实际触发 Responses 流式续写恢复的次数；“续写成功率”表示成功透传的客户端请求数 / 续写尝试次数
-- 续写恢复命中后，命中轮会计入实际拦截；网关丢弃中间命中轮 lifecycle、reasoning item、tentative final answer、message、tool call、`response.completed` 与 `[DONE]`，最终只保留干净完成轮自带的 `response.created` / `response.in_progress` / `response.completed` / `[DONE]`；后续轮再次命中会继续安全续写，直到 `guard_retry_attempts` 耗尽；只有最终成功透传给客户端时，才计入续写成功，耗尽后仍命中则返回 `502`
+- 续写恢复命中后，命中轮会计入降智拦截；网关丢弃中间命中轮 lifecycle、reasoning item、tentative final answer、message、tool call、`response.completed` 与 `[DONE]`，最终只保留干净完成轮自带的 `response.created` / `response.in_progress` / `response.completed` / `[DONE]`；后续轮再次命中会继续安全续写，直到 `guard_retry_attempts` 耗尽；只有最终成功透传给客户端时，才计入续写成功，耗尽后仍命中则返回 `502`
 - 分类优先级固定为 Capacity -> HTTP 429 -> HTTP 502/503 上游不可用 -> 其它 4xx -> 其它 5xx -> 结构化 `error.message`。Capacity 识别容量文案及 `server_is_overloaded`、`slow_down`、`server_overloaded` 等结构化信号；非 Capacity 的 502/503 只按状态码归入上游不可用，不再要求固定英文正文。
 - `error.message` 兜底只读取 `payload.error.message`、`payload.response.error.message`，以及 SSE `response.failed`、`event:error`、兼容 `task_complete` 事件中的相同结构；不会用任意正文子串触发。
 - 六组错误策略统一使用各自配置的 `interval_ms` 固定等待。等待中总 deadline 到期时 timeout 优先，不会重复落样本或创建新 attempt；客户端断开时不派发下一次请求。真实 fetch 启动后才增加对应分类预算、代理总数和 active。
@@ -290,9 +312,9 @@ Issue #26 收口说明：
 - `stream_action=disconnect` 在 chunk 阶段或 EOF 最终结构判定才命中 reasoning/final-answer-only 时都会实际断连并记录 `final_action=disconnect`，不会因为响应已写出而降成 observe-only
 - SSE 事件解析状态固定受 `1MiB` 字节硬上限约束；即使误标流的首个事件就是超大 `response.completed`，也会先按检查失败 fail-closed，不会先误算 progress 或转入 timeout。`none` 或 observe-only 场景继续原样透传并在样本中记录检查失败；reasoning 流式保护无法检查超大 SSE 事件时，尚未写响应则返回 `502 response_inspection_limit_exceeded`，已写响应则取消上游、断开下游并记录 `response_inspection_limit_disconnected_after_forward`，不会静默绕过 516/续写规则
 - 一旦响应头或不可撤回内容已经写给客户端，gateway 就不能把状态改成 502，也不能重新派发并拼接第二轮输出；后续总超时只能取消上游并断开连接，样本记录 `timeout_disconnected_after_forward`
-- 网关内部重试的每次上游尝试都会计入代理请求总数；每次拿到并检查的响应都会计入被检查响应总数；命中当前拦截规则会计入当前规则命中总数，被吞掉重试或最终拦截会计入实际拦截总数
+- 网关内部重试的每次上游尝试都会计入代理请求总数；每次拿到并检查的响应都会计入被检查响应总数；reasoning 规则吞掉重试或最终拦截只进入降智拦截，六组错误策略吞掉或改写的响应只进入重试拦截，二者不混算
 - 命中日志里的 `action=internal_retry remaining=N` 表示本次命中只在网关内部吞掉并继续重试，没有把失败状态返回给 Codex；`action=return_status_502` 才表示已经达到重试上限或配置为 `0`，本次会对 Codex 返回拦截状态
-- `context_compaction` 样本会保留在大盘和导出里；只有实际豁免的 `reasoning_tokens=0` 样本会写入 `intercept_exempt_reason=context_compaction`，其它值仍会计入当前规则命中和实际拦截
+- `context_compaction` 样本会保留在大盘和导出里；只有实际豁免的 `reasoning_tokens=0` 样本会写入 `intercept_exempt_reason=context_compaction`，其它值仍会计入当前规则命中和降智拦截
 - 模型家族一致性面板里的“上游模型”是上游自报
 - “声明一致”不等于已证明真实运行一致
 - “400K 家族异常”只表示行为上疑似不符合 `1M` 家族
@@ -309,6 +331,19 @@ Issue #26 收口说明：
 
 代码层已经完成第一阶段：全量采集、按日落盘、时间段大盘、JSON / CSV 导出、候选特征组合展示。
 同时已补历史导入分析第一版：它独立于实时 reasoning analytics，只做后台聚合摘要，不把本地大库完整灌入实时日文件。
+
+### 观测数据保存与磁盘占用
+
+- 默认 `observability.persistence_mode=lightweight`：reasoning analytics 和“拦截报错”只保存在当前 gateway 的内存中，管理页可立即查看；重启后自然清空，不创建或重写 analytics / `intercept-errors.json` 文件。
+- 在管理页“拦截规则 -> 观测存储与日志”可直接选择“只放内存”或“审计写入硬盘”，并设置 analytics / 拦截错误的条数、MB、最长等待秒数和内存上限，以及 `gateway.log` 的 KB、秒数、单文件 MB、总保留 MB、慢盘队列 MB。保存后立即作用于正在运行的 gateway，不需要重启。
+- 同一进程内的配置保存会按顺序合并到最新配置，`config.json` 先写同目录临时文件再原子替换；磁盘写入失败时该次配置不会应用，管理页会收到稳定的本地错误，不会回显磁盘路径。
+- 需要跨重启留档时选择 `audit`：默认 analytics 累计 `100` 条、约 `32MB` 或等待 `10` 秒任一条件达到后，按日期串行批量写入；拦截错误累计 `20` 条、约 `1MB` 或等待 `2` 秒后批量写入。由纯内存切换到 audit 时，已有内存数据会按新阈值进入批量写队列，拦截错误会先合并已有审计快照，避免覆盖历史记录。每个日期同一时刻只会有一个写入任务，先写临时文件再原子替换正式文件。
+- 不是“攒几百 MB 才一次性写”：默认 analytics 待写内存上限是 `64MB`，可配置最高 `256MB`；拦截错误默认 `16MB`，最高 `64MB`。超过上限会优先促使审计模式刷盘；磁盘持续失败时只保留最新的有界数据并记录告警，不能无限占内存。
+- 在“只放内存”模式把 analytics 或拦截错误的内存上限调小后，已有的超额内存数据会立即从最旧记录开始裁剪；不会等待下一条请求才生效，也不会因此创建审计文件。
+- 上述批量阈值、内存上限及日志批量/轮转参数都可在 `config.json` 的 `observability` 中配置，完整字段见 `config.example.json`。新增 `logs.queue_max_bytes` 控制慢盘时文件日志最多占用的待写内存，默认 `4MB`，允许 `64KB..64MB`；`logs.flush_byte_threshold` 会自动收敛到不超过队列、单文件和总保留上限。
+- 正常关闭或恢复时，gateway 会在最多 `2500ms` 的预算内先等待已经进入的请求完成，再刷出最后一批审计数据；新进请求会返回 `503 gateway_shutting_down`。
+- `state.json` 不属于 analytics。它是安装、启动、停止和恢复 Codex 原始 `base_url` 时的恢复账本，默认位于状态目录根部，例如 `%USERPROFILE%\.codex-retry-gateway\state.json`。管理页会读取它显示 provider、备份和当前 Codex base URL，但约 `3` 秒内复用同一份内存缓存，避免每次刷新都读文件。
+- 管理页的实时状态、请求列表、拦截错误和日志仍约每 `2` 秒刷新；reasoning 历史统计和历史导入改为约 `30` 秒刷新，切换到后台标签时暂停。带日期范围的 analytics 文件只在选择范围或较低频历史刷新时读取，不再跟实时列表一起每两秒扫描。
 
 运行态注意：
 
@@ -373,6 +408,31 @@ reasoning_tokens 异常值 + final_answer only + commentary_not_observed + 时�
 - 不保存完整 prompt、完整 answer 或 Authorization。
 - 不把主动探针样本混进真实代理请求统计。
 
+## 动态供应商池与热切换
+
+`provider_pool.enabled=false` 时保持原有单 `upstream_base_url` 行为，客户端 `Authorization` 继续按 legacy 路径透传。开启后只动态调度 `/responses`、`/v1/responses`、`/chat/completions` 和 `/v1/chat/completions`；其它普通代理路径稳定返回 `404 provider_pool_endpoint_unsupported`，不会意外把客户端密钥转发给 legacy upstream。
+
+Pool 模式当前只允许 loopback 部署。客户端可以携带任意 Authorization，也可以不携带；网关在每个真实 fetch 前删除客户端认证 header 和 `Cookie`，只注入被选 account 的 Bearer credential，取得 Pool lease 的响应不向客户端转发 `Set-Cookie`。该双向隔离只适用于 Pool；`provider_pool.enabled=false` 的 legacy 路径继续透传客户端 Cookie 与上游 Set-Cookie。provider 密钥的持久化明文只保存在受保护的 `config.json`，运行时仅在进程私有 raw config、snapshot 和 lease 中使用；status、配置响应和管理页只返回 `credential_configured` 与固定脱敏预览。若上游回显所选 key，gateway 会在任何 parser、policy、health、request-link、拦截错误或客户端写出前精确替换；替换过程新合成的完整 key 也会继续移除，并删除因正文可能改写而失效的长度、digest、validator 和 range 响应头。Pool 上游若返回 `206 Partial Content`，gateway 无法在可能改写正文后继续保证 range 语义，因此会先取消未消费正文，再稳定返回 `502 provider_pool_partial_content_unsupported`，不会静默改成 `200` 或隐式切换候选。
+
+调度与并发合同：
+
+- `priority` 数值越小越优先。`priority_overflow` 会在高优先级 provider 满载、冷却、熔断或无可用账号时向下一候选溢出；同 priority provider 按 `(inflight + 1) / effective_concurrency` 选择 normalized least-load，并在成功 grant 后稳定轮转。
+- `weighted_share` 只在同一最高可调度 priority tier 内按确定性 SWRR 分配。恢复阶段使用 `weight * recovery_factor_bps` 的 fixed-point credit；只有 health/composite reservation 成功才提交 credit，失败 reservation 不改变公平状态。B 冷却或熔断后立即移出候选，A/C 的有效权重重新归一；B 恢复只影响未来 dispatch，不抢占正在运行的请求。
+- 外层 logical request、全局真实 fetch、provider 和 account 是四套独立 hard cap。retry wait 继续持有 logical lease，但不占 global/provider/account lease；SSE 主动 cancel/abort 会等待 cleanup 完成或最多 1000ms 的有界 cleanup 点后才释放 physical lease。
+- admission waiter 默认最多 100，可在 `1..100` 内调低。已接纳 waiter 没有 gateway timeout，会一直等到获准、客户端断开或 gateway shutdown；队列已满时立即返回 `503 gateway_queue_full`，且不读取完整正文、不创建 attempt、不调用上游。
+
+健康与路由合同：
+
+- cooldown 与 circuit breaker 是两个独立热开关。401/key error 只冷却 account，429 默认先冷却 account，model/capacity error 只冷却 route，满足阈值的 transport/5xx 才打开 provider breaker。
+- 人工立即解除 cooldown/breaker 会进入只允许一个真实 probe 的 half-open；成功后 provider 按 25%/50%/75%/100% 渐进恢复，失败则重新打开。
+- `provider_pool.model_routing.enabled` 可随时关闭。开启时只做 provider 内精确 `requested_model -> routed_model` 映射；例如 A 可把 `gpt-5.6-sol` 改成 `gpt-5.6-terra`。切到 B 时仍从客户端不可变的原始 model 重新计算，不会链式映射 A 的结果。
+- 无状态请求在尚未向客户端交付时，HTTP 401/结构化 auth、model、capacity、429、408/425、5xx，以及 HTTP 200 SSE 中可归类为 auth、model、capacity、429 或 5xx 的结构化 failure 或写前断流都可直接切下一个 candidate。任意 `response.failed` 不是单独的快切凭据。该 switch 使用独立预算，不消耗六组 error-policy 或 guard retry；已经输出 progress 后只记录未来 health，不切换、不重放、不拼接第二轮。
+- Responses SSE 只有在 HTTP 2xx、观察到 `response.completed`、没有 `response.failed` / `response.incomplete`、inspection 无截断或超限残留、clean EOF 且客户端未 abort 时，才建立 affinity binding 并记 health success；`[DONE]` 只是可选 framing。失败、incomplete 或截断流不会因 HTTP 200 被误记成功；仍可归类的结构化 family 按原 scope 记失败，其余保持 `no_change`。
+
+Responses affinity 仅保存在当前进程内存，不写 config、state、analytics 或其它文件。同一 provider 下省略 `state_scope_id` 的账号默认各自使用 account ID，只有显式写成相同 scope 才共享状态域。命中时固定原 provider/account/routed model；miss/stale discovery 的每个候选都原样收到客户端 `previous_response_id`，网关不会删除、置空或改写它。`weighted_share` discovery 使用冻结的 credit 副本，首候选与下一次普通 weighted grant 一致但不消耗运行时 credit。只有明确的 machine-readable `param=previous_response_id` state-not-found 才尝试下一个独立状态域；所有候选都明确不认识时返回 `409 response_affinity_unresolved`。既有 continuation recovery 仍只修改自己的内部续写副本，两套行为互不混用。
+
+管理配置更新使用完整 public provider-pool snapshot、`expected_revision` 和每个账号一条 `credential_ops: keep|replace|clear`。成功时先原子写盘再发布新 runtime snapshot；降低 cap、禁用/删除 provider 或替换 credential 不会抢占在途 fetch/SSE，旧 runtime identity 会 draining 到引用归零。
+
 ## 如何调整拦截条件
 
 编辑：
@@ -412,6 +472,20 @@ macOS / Linux: ~/.codex-retry-gateway/config/config.json
   - 使用 `reasoning_tokens` 或 `final_answer_only_high_xhigh` 时，`intercept_streaming` 与 `intercept_non_streaming` 不能同时为 `false`；`none` 模式允许二者同时关闭并在复用启动时原样保留
 - `endpoints`
   - 默认包含 root 与 `/v1` 两套路径
+- `max_concurrent_requests_enabled`
+  - 默认 `true`；开启时普通代理外层请求按全局 FIFO 使用执行槽位，关闭时表示不限并发
+  - 关闭时已排队请求会立即按 FIFO 放行，新请求不再排队；数值字段仍保留，重新开启后继续生效
+- `max_concurrent_requests`
+  - 默认 `15`，只接受 `1..64` 的十进制安全整数
+  - 上限只影响尚未获准执行的普通代理请求；调低不取消已运行请求，调高立即按 FIFO 放行更多 waiter
+- `config_schema_version` / `config_revision`
+  - 当前 schema 为 `2`；revision 从 `1` 开始，只由成功的管理配置写入递增
+  - provider-pool 更新必须携带最新 `expected_revision`，冲突返回 `409 config_revision_conflict`
+- `provider_pool`
+  - 完整示例见 `config.example.json`；它是磁盘 raw config 示例，不是管理 API 的 public projection。默认关闭；启用前必须把 `REPLACE_WITH_PROVIDER_API_KEY` 替换为真实供应商密钥，开启时只允许 loopback，并要求至少一个 enabled provider 与一个已配置 credential 的 enabled account
+  - `max_queued_requests` 默认 `100`、范围 `1..100`；`upstream_fetch_concurrency` 控制真实 fetch 全局 hard cap
+  - `selection.mode` 支持 `priority_overflow` / `weighted_share`；provider/account 的 `max_concurrency` 分别限制各自真实 fetch
+  - `model_routing.enabled`、`cooldown.enabled`、`circuit_breaker.enabled` 和 `stateful_affinity.enabled` 均可热开关；affinity 数据始终仅在内存
 - `non_stream_status_code`
   - 默认 `502`
 - `guard_retry_attempts`
@@ -422,7 +496,7 @@ macOS / Linux: ~/.codex-retry-gateway/config/config.json
   - `0` 表示不做内部尝试，直接按最终动作处理
   - 必须是大于等于 `0` 的普通十进制整数，管理页保存后立即生效；作为旧错误策略的迁移预算时还必须位于 JavaScript 安全整数范围
 - `capacity_retry` / `http_429_retry` / `upstream_unavailable_retry` / `http_4xx_retry` / `http_5xx_retry` / `error_message_retry`
-  - Capacity 默认 `{ "enabled": true, "max_retries": 5, "interval_ms": 1000 }`；其余五组默认 `{ "enabled": false, "max_retries": 3, "interval_ms": 1000 }`
+  - 前五组默认 `{ "enabled": true, "max_retries": 36000, "interval_ms": 30000 }`；`error_message_retry` 默认 `{ "enabled": true, "max_retries": 10, "interval_ms": 30000 }`
   - 分类顺序固定为 Capacity、HTTP 429、HTTP 502/503、其它 4xx、其它 5xx、结构化 `error.message`；前一类命中后不再落入后续分类
   - `upstream_unavailable_retry` 处理所有非 Capacity 的 HTTP 502/503，以及命中 `endpoints` 路径上的 transport `TypeError("fetch failed")`；后者没有可伪造的上游 HTTP 状态，每次重试都会创建新的真实 attempt
   - `http_4xx_retry` 排除 429；`http_5xx_retry` 排除 502/503；列表外路径不应用六组策略，transport 失败直接返回稳定 `502/upstream_error/upstream_fetch_failed`
@@ -432,6 +506,7 @@ macOS / Linux: ~/.codex-retry-gateway/config/config.json
 - `capacity_error_action` / `http_429_action`
   - 旧配置/API 兼容字段，新管理页不再显示；显式使用旧字段时仍保留透传、返回 502、重试后透传和重试后返回 502 语义，写盘重启后也不降级
   - 新 retry 对象决定是否重试、次数和间隔；兼容动作只保留耗尽后透传或返回 502 的旧终态语义。新管理页保存时会将兼容终态归一为透传
+  - 新旧字段全部缺失时，两组兼容动作默认均为 `retry_then_pass_through`，不得用 `pass_through` 覆盖已开启的声明默认对象
 - `latency_guard`
   - 默认 `enabled=false`；禁用时不创建策略超时计时器，`0` 表示单独关闭对应阈值
 - `first_progress_timeout_ms` 限制每次已派发 attempt 等待首个有效输出的时间；计时从本地 header/request 准备完成、紧邻真实 fetch 时开始，本地准备耗时不会伪装成上游首字超时；lifecycle、心跳、元数据和 encrypted reasoning 不算 progress，非空文字、commentary、final answer、tool/function call 算 progress
@@ -488,9 +563,16 @@ bash ./scripts/start-gateway.sh --restart-if-running
 
 - 可以同时处理多个 Codex 请求；每个请求都会独立读取请求体、请求上游、检查响应并更新统计。
 - `guard_retry_attempts` 的内部重试是按单个客户端请求独立计算的，不会和其他并发请求共享重试次数。
+- 默认 `max_concurrent_requests_enabled=true`、`max_concurrent_requests=15`。开启时，普通代理外层请求从获得执行槽位到客户端最终收口一直占用同一个槽位；内部 transport、错误策略、reasoning 与续写重试及其等待都不提前释放或重复占用该槽位。
+- 上限已满或已有 waiter 时，新普通请求按 FIFO 排队。排队发生在 request-link 创建后、完整请求体读取前，因此 waiter 不预读最高 `100MiB` 正文、不创建上游 attempt，也不增加 attempt 级代理总数或 active 指标。`health`、管理 UI/API 和主动探针绕过该闸门，普通 bypass 路径仍受它治理。
+- admission queue 默认最多接纳 100 个 waiter，并可在 `1..100` 内调低；已满时第一个溢出请求立即得到 `503 gateway_queue_full`。已接纳 waiter 没有 gateway 自设等待超时，但客户端、中间代理、OS 断开或 gateway shutdown 仍可终止连接。关闭 logical concurrency 开关会立即 FIFO 排空既有 waiter，因此仍可能突然增加 attempt scheduler 压力。
+- 排队客户端主动断开时立即原位移除，以 `client_disconnected`、零 attempt 收口；gateway 恢复、SIGINT 或 SIGTERM 开始关闭时，仍在排队的连接先收到稳定 `503/codex_retry_gateway_error/gateway_shutting_down`，已获准的请求再在现有关闭预算内完成。
+- `/api/request-links` 把 admission queue 按 `queue_offset` / `queue_limit`（单页最多 `100`）分页，并返回准确的总数、位置和前后 omitted 数。页面只创建当前页 DOM；单请求 phase 还区分 `admission_queued`、`preparing`、`dispatch_waiting`、`running` 与 `retry_waiting`。“正在请求”的条数和 `当前并发 A / L` 或 `A / 不限` 均来自同一快照的 `active_count`。
 - 日志写入使用同一个进程内 `WriteStream` 追加到日志文件；在当前单进程模型下，日志写入会按事件循环顺序排队，不会出现多进程同时抢写同一个日志文件的问题。
 - UI 实时日志来自内存里的 `log_entries`，文件日志和 UI 日志都会记录同一类事件。
-- UI 请求列表来自独立的进程内环形列表，最多保留 100 个外层代理请求；超过上限时优先淘汰最旧终态，较小显示条数也优先包含正在请求的条目。状态按 `preparing -> running -> completed/failed` 收口，只有最终客户端 HTTP 2xx/3xx 且动作非失败时为 completed；透传 429/5xx、请求体超限、transport 失败和 gateway 最终返回 502 都归为 failed。内部重试不会重复创建外层记录，而是聚合为同一请求的 attempt；Token 为已完成 attempt 的累计 usage，Responses 的 `input_tokens` 与 Chat Completions 的 `prompt_tokens` 都作为 API 输入总量，缓存输入是输入子集，缓存创建按上游独立字段保存，二者都不会重复计入总 Token。列表和详情只在显示层把“输入”计算为总输入减缓存输入，列表按实际存在的数据动态省略缺失子字段；推理 Token 是输出 Token 的子集，缺失上游 total 时按 input + output 回退计算。TPS 采用最新已完成 attempt 的上游 usage 口径，上游未返回 usage 时显示未知。`intercepted` 表示任一 attempt 曾由 gateway 接管；只有最终客户端 2xx/3xx 成功且最终 attempt 未拦截时才显示“已恢复”，运行中或最终失败不会提前显示恢复。列表摘要不携带正文；详情在白名单元数据和最近 25 次 attempt 之外，返回客户端原始请求正文与最终实际写给客户端的响应正文预览，每侧最多 `64 KiB`。正文不做字段脱敏，详情会格式化普通 JSON 与 SSE `data:` 中的 JSON；超长正文返回未脱敏的有界前缀，超长、二进制和未完整结束状态会显式标记。失败摘要仍只保留格式受限的 `type/code`，不返回不受控的上游 `error.message` 或请求头中的 Authorization/Cookie。URL 中常见敏感 query 参数值仍替换为 `REDACTED`，但正文、链接和其余 query 都可能包含敏感业务内容，整个管理面仅限可信单用户 loopback；进程重启后全部清空。
+- 观测数据默认使用 `observability.persistence_mode=lightweight`，analytics 和拦截错误只保存在内存，重启后清空；需要跨重启保留时改为 `audit`。审计模式按数量、字节和最长等待批量落盘，并限制待写内存；这些阈值都可在 `config.json` 的 `observability` 中调整。文件日志也先进入内存 batch，默认累计 `64KB` 或等待 `500ms` 后合并写盘。日志文件达到 `50MB` 自动轮转，当前文件和网关自己生成的归档合计最多保留约 `200MB`。启动和每次轮转时才扫描归档目录，不会每写一条日志就重新扫描文件夹；磁盘长期阻塞时，文件日志待写队列默认最多占用 `4MB`，可通过 `observability.logs.queue_max_bytes` 在 `64KB..64MB` 内调整。超出部分只保留在当前控制台输出，普通代理不等待日志落盘。
+- UI 请求列表来自独立的进程内环形列表，最多保留 100 个外层代理请求；超过上限时优先淘汰最旧终态。管理页始终读取并显示当前进程内保留的全部条目，不再发送自定义 `limit` 或保存显示数量偏好；管理 API 的 `limit` 查询参数继续保留给其它调用方。状态按 `preparing -> running -> completed/failed` 收口，只有最终客户端 HTTP 2xx/3xx 且动作非失败时为 completed；透传 429/5xx、请求体超限、transport 失败和 gateway 最终返回 502 都归为 failed。内部重试不会重复创建外层记录，而是聚合为同一请求的 attempt；Token 为已完成 attempt 的累计 usage，Responses 的 `input_tokens` 与 Chat Completions 的 `prompt_tokens` 都作为 API 输入总量，缓存输入是输入子集，缓存创建按上游独立字段保存，二者都不会重复计入总 Token。列表和详情只在显示层把“输入”计算为总输入减缓存输入，列表按实际存在的数据动态省略缺失子字段；推理 Token 是输出 Token 的子集，缺失上游 total 时按 input + output 回退计算。TPS 采用最新已完成 attempt 的上游 usage 口径，上游未返回 usage 时显示未知。`intercepted` 表示任一 attempt 曾由 gateway 接管；只有最终客户端 2xx/3xx 成功且最终 attempt 未拦截时才显示“已恢复”，运行中或最终失败不会提前显示恢复。列表摘要不携带正文；详情在白名单元数据和最近 25 次 attempt 之外，返回客户端原始请求正文与最终实际写给客户端的响应正文预览，每侧最多 `64 KiB`。预览构建层不做通用字段级二次脱敏，`redacted=false` 不表示内容等于原始上游字节；Pool 最终响应中的所选 account credential 已在客户端写出前替换，Responses 安全路径的 `encrypted_content` 剥离仍独立生效。详情会格式化普通 JSON 与 SSE `data:` 中的 JSON；超长正文返回该处理后内容的有界前缀，并明确显示捕获字节数和原始总字节数。“传输已结束”和“内容已截断”允许同时出现，前者只描述传输生命周期。二进制和未完整结束状态也会显式标记。失败摘要仍只保留格式受限的 `type/code`，不返回不受控的上游 `error.message` 或请求头中的 Authorization/Cookie。持久化“拦截报错”额外保留的内容例外仅限 gateway 实际接管的上游错误 JSON/SSE 前缀，每条最多 `64 KiB`；会话组明细可点击“查看返回”显示该次处理后内容，不能把它等同为最终客户端响应或普通 request-link 详情。URL 中常见敏感 query 参数值仍替换为 `REDACTED`，但正文、链接和其余 query 都可能包含敏感业务内容，整个管理面仅限可信单用户 loopback；上述 request-links 进程内数据会在 gateway 重启后清空，持久化的拦截报错遵循独立的 7 天 / 2000 条保留规则。
+- 上一条的 `100` 条上限只适用于终态历史裁剪；admission queued、preparing、dispatch waiting、running 与 retry waiting 不会被该裁剪淘汰。排队项单独分页，不混入三张执行/终态列表。
 
 需要注意：
 
@@ -533,5 +615,6 @@ macOS / Linux: ~/.codex-retry-gateway
 - `scripts/test-gateway-e2e.mjs` 覆盖四个默认 endpoint、SSE/非流式、策略与 analytics；三个生命周期 E2E 覆盖 Windows/Unix install、launch、PID 身份、回滚和 restore。
 - 这些 UI 断言主要基于 Node `fetch`、`vm.Script` 和 fake DOM，不等同于可见真实浏览器验收。
 - 2026-08-09 本轮在隔离动态端口完成 `test-request-links.mjs`、`test-upstream-error-policy.mjs`、`test-pre-dispatch-client-disconnect.mjs`、`test-install-restore.mjs`、`test-launch-ui.mjs` 和 `test-launch-ui-unix.mjs`；Node 语法、JSON、PowerShell 7/5.1 AST 也通过。完整 `scripts/test-gateway-e2e.mjs` 已使用本机现有 SQLite CLI 尝试执行，但在进入本轮重试场景前被工作区既有模型目录测试 WIP 阻塞：测试期待 `/backend-api/codex/models` 返回 200，当前 gateway 返回 404。未启动、访问或替换真实 `127.0.0.1:4610`，不能把该完整 E2E 声明为通过。
+- 2026-08-15 已在临时 SQLite、临时 config/state 和动态非 `4610` 端口重新执行：完整 gateway E2E、11 套 provider-pool focused tests、3 套生命周期测试及 8 套相关集成回归均通过。旧 `/backend-api/codex/models` 本地目录场景不属于当前产品合同，已从 E2E WIP 移除；三套生命周期测试同时覆盖同一 provider 两账号的 live rehydrate、单次 revision 递增、双 credential 保留和 public status 无 secret。全程未访问、停止、重启或替换真实 `127.0.0.1:4610`。
 - `.github/workflows/macos-smoke.yml` 声明 push/PR trigger、macOS/Node 20 和 Unix launch smoke，但没有 `workflow_dispatch`。2026-08-08 GitHub API 显示上游 workflow 为 `disabled_manually`；当前 fork API 返回已注册 workflow 数为 0。远端状态可能变化，重新启用后由下一次符合条件的 push/PR 触发。
 - 带日期的历史实测、问题根因和旧 PASS 保留在 `err.md`；判断当前版本时必须以当前 commit 的重新执行结果为准。
