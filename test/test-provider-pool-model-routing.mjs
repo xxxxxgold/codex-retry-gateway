@@ -127,7 +127,15 @@ function createProviderPool(aPort, bPort) {
       max_provider_switches_per_round: 2,
       max_provider_switches_per_request: 8,
     },
-    model_routing: { enabled: true },
+    model_routing: {
+      enabled: true,
+      provider_rules: [{
+        id: "sol-provider-preference",
+        requested_model: "gpt-5.6-sol",
+        mode: "fallback",
+        provider_ids: ["provider-a"],
+      }],
+    },
     cooldown: { enabled: false },
     circuit_breaker: { enabled: false },
     stateful_affinity: {
@@ -541,6 +549,9 @@ async function run() {
     assert(firstAttempt.provider_id === "provider-a", "attempt 必须公开 provider_id");
     assert(firstAttempt.account_id === "account-a", "attempt 必须公开 account_id");
     assert(firstAttempt.route_id === "a-sol", "attempt 必须公开 route_id");
+    assert(firstAttempt.provider_rule_id === "sol-provider-preference", "attempt 必须公开 provider_rule_id");
+    assert(firstAttempt.provider_rule_mode === "fallback", "attempt 必须公开 provider_rule_mode");
+    assert(firstAttempt.provider_rule_tier === "preferred", "首选 attempt 必须公开 preferred tier");
     assert(Number.isSafeInteger(firstAttempt.config_revision), "attempt 必须公开 config_revision");
     assert(firstAttempt.requested_model === "gpt-5.6-sol", "attempt 必须区分 requested_model");
     assert(firstAttempt.routed_model === "gpt-5.6-terra-a", "attempt 必须区分 routed_model");
@@ -557,6 +568,12 @@ async function run() {
     assert(firstAttempt.delivery_committed === true, "成功响应必须标记 delivery committed");
 
     const statusAfterFirst = await request(`${origin}${statusPath}`);
+    const firstRecentSample = statusAfterFirst.payload?.reasoning_behavior?.recent_samples?.find(
+      (sample) => sample.attempt_id === firstAttempt.attempt_id,
+    );
+    assert(firstRecentSample?.provider_rule_id === "sol-provider-preference", "status recent sample 必须投影 rule id");
+    assert(firstRecentSample?.provider_rule_mode === "fallback", "status recent sample 必须投影 rule mode");
+    assert(firstRecentSample?.provider_rule_tier === "preferred", "status recent sample 必须投影 preferred tier");
     const currentPublicPool = copyPublicPool(statusAfterFirst.payload.config.provider_pool);
     currentPublicPool.model_routing.enabled = false;
     const disableRouting = await request(`${origin}${configPathname}`, {
@@ -579,6 +596,11 @@ async function run() {
     });
     assert(passthrough.response.status === 200, `关闭模型路由请求失败: ${passthrough.text}`);
     assert(providerA.requests.at(-1).payload.model === "gpt-5.6-sol", "关闭路由时必须原样发送 requested model");
+    const passthroughRequestLink = await readLatestRequestLinkDetail(origin);
+    assert(passthroughRequestLink?.attempts?.length === 1, "关闭路由后仍应公开一个 provider attempt");
+    assert(passthroughRequestLink.attempts[0].provider_rule_id === null, "default tier 的 rule id 必须为 null");
+    assert(passthroughRequestLink.attempts[0].provider_rule_mode === null, "default tier 的 rule mode 必须为 null");
+    assert(passthroughRequestLink.attempts[0].provider_rule_tier === "default", "关闭路由后的 tier 必须为 default");
 
     const reenablePublicPool = copyPublicPool(disableRouting.payload.config.provider_pool);
     reenablePublicPool.model_routing.enabled = true;
@@ -613,6 +635,9 @@ async function run() {
     const [failedAttempt, recoveredAttempt] = failoverRequestLink.attempts;
     assert(
       failedAttempt.provider_id === "provider-a" &&
+        failedAttempt.provider_rule_id === "sol-provider-preference" &&
+        failedAttempt.provider_rule_mode === "fallback" &&
+        failedAttempt.provider_rule_tier === "preferred" &&
         failedAttempt.switch_index === 0 &&
         failedAttempt.health_after?.outcome === "transport_failure" &&
         failedAttempt.delivery_committed === false,
@@ -620,6 +645,9 @@ async function run() {
     );
     assert(
       recoveredAttempt.provider_id === "provider-b" &&
+        recoveredAttempt.provider_rule_id === "sol-provider-preference" &&
+        recoveredAttempt.provider_rule_mode === "fallback" &&
+        recoveredAttempt.provider_rule_tier === "fallback" &&
         recoveredAttempt.switch_index === 1 &&
         recoveredAttempt.selection_reason === "provider_switch" &&
         recoveredAttempt.health_after?.outcome === "success" &&

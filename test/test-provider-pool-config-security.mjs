@@ -130,7 +130,29 @@ function buildPublicPool(baseUrl) {
       max_provider_switches_per_round: 2,
       max_provider_switches_per_request: 8,
     },
-    model_routing: { enabled: false },
+    model_routing: {
+      enabled: true,
+      provider_rules: [
+        {
+          id: "sol-exclusive",
+          requested_model: "gpt-5.6-sol",
+          mode: "exclusive",
+          provider_ids: ["provider-a"],
+        },
+        {
+          id: "luna-fallback",
+          requested_model: "gpt-5.6-luna",
+          mode: "fallback",
+          provider_ids: ["provider-b", "provider-a"],
+        },
+        {
+          id: "case-sensitive-model",
+          requested_model: "GPT-5.6-sol",
+          mode: "exclusive",
+          provider_ids: ["provider-b"],
+        },
+      ],
+    },
     cooldown: {
       enabled: true,
       default_429_ms: 60000,
@@ -199,6 +221,24 @@ function buildPublicPool(baseUrl) {
             state_scope_id: "provider-a-project",
           },
         ],
+      },
+      {
+        id: "provider-b",
+        name: "Provider B Disabled",
+        enabled: false,
+        base_url: baseUrl,
+        priority: 20,
+        weight: 1,
+        max_concurrency: 1,
+        state_namespace: "provider-b-project",
+        cooldown_mode: "inherit",
+        circuit_breaker_mode: "inherit",
+        responses_state_not_found_codes: ["previous_response_not_found"],
+        model_routing: {
+          unmapped_policy: "passthrough",
+          routes: [],
+        },
+        accounts: [],
       },
     ],
   };
@@ -290,6 +330,11 @@ async function run() {
     assert(legacyStatus.payload?.config?.config_schema_version === 2, "legacy runtime 应补 schema 2");
     assert(legacyStatus.payload?.config?.config_revision === 1, "legacy runtime 应补 revision 1");
     assert(legacyStatus.payload?.config?.provider_pool?.enabled === false, "legacy runtime 默认关闭 pool");
+    assert(
+      Array.isArray(legacyStatus.payload?.config?.provider_pool?.model_routing?.provider_rules) &&
+        legacyStatus.payload.config.provider_pool.model_routing.provider_rules.length === 0,
+      "稀疏 config 缺少 provider_rules 时 public runtime 应规范化为 []",
+    );
     assert((await readFile(rawConfigPath, "utf8")) === legacyText, "启动不得自动改写稀疏 config");
 
     const legacyProxy = await request(`${origin}/responses`, {
@@ -346,6 +391,11 @@ async function run() {
     assert(findAccount(replaceResult.payload.config, "account-a")?.credential_configured, "A 应已配置凭据");
     assert(findAccount(replaceResult.payload.config, "account-b")?.credential_configured, "B 应已配置凭据");
     assert(
+      JSON.stringify(replaceResult.payload.config.provider_pool.model_routing.provider_rules) ===
+        JSON.stringify(pool.model_routing.provider_rules),
+      "provider rules 应按原顺序和大小写进入 public config",
+    );
+    assert(
       findAccount(replaceResult.payload.config, "account-a")?.state_scope_id === "account-a" &&
         findAccount(replaceResult.payload.config, "account-b")?.state_scope_id === "account-b",
       "同一 provider 下未显式配置 state scope 的账号必须默认使用各自 account ID",
@@ -354,6 +404,11 @@ async function run() {
     let rawConfig = JSON.parse(await readFile(rawConfigPath, "utf8"));
     assert(findAccount(rawConfig, "account-a")?.credential?.api_key === secretA, "A 密钥应仅写入 config");
     assert(findAccount(rawConfig, "account-b")?.credential?.api_key === secretB, "B 密钥应仅写入 config");
+    assert(
+      JSON.stringify(rawConfig.provider_pool.model_routing.provider_rules) ===
+        JSON.stringify(pool.model_routing.provider_rules),
+      "provider rules 应完整写入 raw config 且不改变精确模型大小写",
+    );
 
     const keepResult = await postConfig(origin, {
       expected_revision: revisionAfterReplace,
@@ -390,6 +445,63 @@ async function run() {
     assert(findAccount(rawConfig, "account-a")?.credential?.api_key === secretA2, "clear B 不得影响 A");
 
     const diskBeforeInvalid = await readFile(rawConfigPath, "utf8");
+    const invalidRuleCases = [
+      ["root model_routing 未知字段", (candidate) => {
+        candidate.model_routing.unexpected = true;
+      }],
+      ["rule 未知字段", (candidate) => {
+        candidate.model_routing.provider_rules[0].unexpected = true;
+      }],
+      ["非法 mode", (candidate) => {
+        candidate.model_routing.provider_rules[0].mode = "weighted";
+      }],
+      ["空 requested_model", (candidate) => {
+        candidate.model_routing.provider_rules[0].requested_model = "";
+      }],
+      ["空 provider_ids", (candidate) => {
+        candidate.model_routing.provider_rules[0].provider_ids = [];
+      }],
+      ["重复 provider ID", (candidate) => {
+        candidate.model_routing.provider_rules[0].provider_ids = ["provider-a", "provider-a"];
+      }],
+      ["未知 provider ID", (candidate) => {
+        candidate.model_routing.provider_rules[0].provider_ids = ["provider-unknown"];
+      }],
+      ["重复 rule ID", (candidate) => {
+        candidate.model_routing.provider_rules[1].id =
+          candidate.model_routing.provider_rules[0].id;
+      }],
+      ["重复 requested model", (candidate) => {
+        candidate.model_routing.provider_rules[1].requested_model =
+          candidate.model_routing.provider_rules[0].requested_model;
+      }],
+    ];
+    for (const [label, mutate] of invalidRuleCases) {
+      const candidate = structuredClone(clearResult.payload.config.provider_pool);
+      mutate(candidate);
+      const invalidRule = await postConfig(origin, {
+        expected_revision: currentRevision,
+        provider_pool: candidate,
+        credential_ops: credentialOps(),
+      });
+      assert(
+        invalidRule.response.status === 400 &&
+          invalidRule.payload?.error?.code === "invalid_config",
+        `${label} 应返回 400 invalid_config: ${invalidRule.text}`,
+      );
+      assertNoSecrets(invalidRule.text, `${label} 错误响应`);
+      assert(
+        (await readFile(rawConfigPath, "utf8")) === diskBeforeInvalid,
+        `${label} 不得改写 raw config`,
+      );
+      const statusAfterInvalidRule = await request(`${origin}${statusPath}`);
+      assertPublicConfig(statusAfterInvalidRule.payload?.config, currentRevision);
+      assert(
+        JSON.stringify(statusAfterInvalidRule.payload?.config?.provider_pool) ===
+          JSON.stringify(clearResult.payload.config.provider_pool),
+        `${label} 不得替换 runtime provider pool`,
+      );
+    }
     for (const hostileLoopbackUrl of [
       "http://127.attacker.example/v1",
       "http://127.0.0.1.nip.io/v1",

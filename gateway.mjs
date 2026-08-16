@@ -245,6 +245,7 @@ function createDefaultProviderPoolConfig() {
     },
     model_routing: {
       enabled: false,
+      provider_rules: [],
     },
     cooldown: {
       enabled: true,
@@ -1333,6 +1334,73 @@ function normalizeProviderModelRouting(value, fieldName) {
   return { unmapped_policy: unmappedPolicy, routes };
 }
 
+/** 规范化全局模型到供应商集合的精确路由规则。 */
+function normalizeProviderSelectionRules(value, providerIds, fieldName) {
+  const ruleSources = normalizeProviderPoolArray(
+    value,
+    [],
+    fieldName,
+    PROVIDER_POOL_MAX_ROUTES,
+  );
+  const ruleIds = new Set();
+  const requestedModels = new Set();
+  return ruleSources.map((rule, index) => {
+    const ruleField = `${fieldName}[${index}]`;
+    assertProviderPoolKeys(
+      rule,
+      ["id", "requested_model", "mode", "provider_ids"],
+      ruleField,
+    );
+    const id = normalizeProviderPoolId(rule.id, `${ruleField}.id`);
+    const requestedModel = normalizeProviderPoolText(
+      rule.requested_model,
+      "",
+      `${ruleField}.requested_model`,
+    );
+    if (rule.mode !== "exclusive" && rule.mode !== "fallback") {
+      throw new Error(`${ruleField}.mode 必须是 exclusive 或 fallback`);
+    }
+    const providerIdSources = normalizeProviderPoolArray(
+      rule.provider_ids,
+      [],
+      `${ruleField}.provider_ids`,
+      PROVIDER_POOL_MAX_PROVIDERS,
+    );
+    if (providerIdSources.length === 0) {
+      throw new Error(`${ruleField}.provider_ids 不得为空`);
+    }
+    const seenProviderIds = new Set();
+    const normalizedProviderIds = providerIdSources.map((providerId, providerIndex) => {
+      const normalizedProviderId = normalizeProviderPoolId(
+        providerId,
+        `${ruleField}.provider_ids[${providerIndex}]`,
+      );
+      if (seenProviderIds.has(normalizedProviderId)) {
+        throw new Error(`${ruleField}.provider_ids 不得重复`);
+      }
+      if (!providerIds.has(normalizedProviderId)) {
+        throw new Error(`${ruleField}.provider_ids 引用了不存在的 Provider`);
+      }
+      seenProviderIds.add(normalizedProviderId);
+      return normalizedProviderId;
+    });
+    if (ruleIds.has(id)) {
+      throw new Error(`${fieldName} 的 id 必须唯一`);
+    }
+    if (requestedModels.has(requestedModel)) {
+      throw new Error(`${fieldName} 的 requested_model 必须唯一`);
+    }
+    ruleIds.add(id);
+    requestedModels.add(requestedModel);
+    return {
+      id,
+      requested_model: requestedModel,
+      mode: rule.mode,
+      provider_ids: normalizedProviderIds,
+    };
+  });
+}
+
 function normalizeProviderPoolAccount(
   value,
   fieldName,
@@ -1593,7 +1661,11 @@ function normalizeProviderPoolConfig(
   }
 
   const modelRouting = source.model_routing === undefined ? {} : source.model_routing;
-  assertProviderPoolKeys(modelRouting, ["enabled"], "provider_pool.model_routing");
+  assertProviderPoolKeys(
+    modelRouting,
+    ["enabled", "provider_rules"],
+    "provider_pool.model_routing",
+  );
   const cooldown = source.cooldown === undefined ? {} : source.cooldown;
   assertProviderPoolKeys(
     cooldown,
@@ -1814,6 +1886,11 @@ function normalizeProviderPoolConfig(
     providerIds.add(normalized.id);
     return normalized;
   });
+  const providerRules = normalizeProviderSelectionRules(
+    modelRouting.provider_rules,
+    providerIds,
+    "provider_pool.model_routing.provider_rules",
+  );
 
   const normalized = {
     enabled: normalizeProviderPoolBoolean(
@@ -1853,6 +1930,7 @@ function normalizeProviderPoolConfig(
         defaults.model_routing.enabled,
         "provider_pool.model_routing.enabled",
       ),
+      provider_rules: providerRules,
     },
     cooldown: normalizedCooldown,
     circuit_breaker: normalizedBreaker,
@@ -4343,6 +4421,9 @@ function buildReasoningBehaviorAttemptSample(runtime, requestTracking, attemptIn
     provider_id: null,
     account_id: null,
     route_id: null,
+    provider_rule_id: null,
+    provider_rule_mode: null,
+    provider_rule_tier: "default",
     config_revision: null,
     requested_model: requestModel,
     routed_model: null,
@@ -9661,6 +9742,7 @@ async function applyRuntimeConfigUpdate(runtime, payload) {
     ? createProviderPoolRuntime(nextConfig.provider_pool, {
         configRevision: nextConfig.config_revision,
         sharedState: runtime.providerPoolSharedState,
+        previousRuntime: previousProviderPoolRuntime,
       })
     : null;
   if (previousProviderPoolRuntime) {
@@ -19842,12 +19924,33 @@ function createProviderPoolAttemptHealthRecorder(runtime, lease, requestTracking
   };
 }
 
+/** 将规则 tier 收敛为管理 API 的稳定五值合同。 */
+function normalizeProviderRuleTier(value) {
+  return value === "exclusive" ||
+      value === "preferred" ||
+      value === "fallback" ||
+      value === "affinity"
+    ? value
+    : "default";
+}
+
 /** 将本次不可变 provider lease 事实写入 attempt 样本。 */
 function applyProviderPoolLeaseToReasoningSample(sample, lease, options = {}) {
   if (!sample || !lease) return;
+  const providerRuleTier = normalizeProviderRuleTier(lease.providerRuleTier);
+  const hasProviderRule = providerRuleTier === "exclusive" ||
+    providerRuleTier === "preferred" ||
+    providerRuleTier === "fallback";
   sample.provider_id = lease.providerId;
   sample.account_id = lease.accountId;
   sample.route_id = lease.routeId || null;
+  sample.provider_rule_id = hasProviderRule
+    ? normalizeNonEmptyString(lease.providerRuleId)
+    : null;
+  sample.provider_rule_mode = hasProviderRule
+    ? normalizeNonEmptyString(lease.providerRuleMode)
+    : null;
+  sample.provider_rule_tier = providerRuleTier;
   sample.config_revision = lease.configRevision;
   sample.requested_model = normalizeNonEmptyString(options.requestedModel);
   sample.routed_model = normalizeNonEmptyString(lease.routedModel);
@@ -19885,13 +19988,15 @@ function getCurrentProviderPoolRuntime(runtime) {
     runtime.providerPoolRuntime.config !== providerPool ||
     runtime.providerPoolRuntime.configRevision !== configRevision
   ) {
-    if (runtime.providerPoolRuntime) {
-      retireProviderPoolRuntime(runtime.providerPoolRuntime, "runtime_replaced");
+    const previousProviderPoolRuntime = runtime.providerPoolRuntime;
+    if (previousProviderPoolRuntime) {
+      retireProviderPoolRuntime(previousProviderPoolRuntime, "runtime_replaced");
     }
     runtime.providerPoolRuntime = createProviderPoolRuntime(providerPool, {
       configRevision,
       sharedState: runtime.providerPoolSharedState,
       healthHooks: buildProviderPoolHealthHooks(runtime),
+      previousRuntime: previousProviderPoolRuntime,
     });
   }
   return runtime.providerPoolRuntime;
@@ -20860,10 +20965,21 @@ function buildRequestLinkAttemptProviderPoolTelemetry(sample) {
         .slice(0, 16)
     : [];
   const hasProviderPoolLease = Boolean(normalizeNonEmptyString(sample?.provider_id));
+  const providerRuleTier = normalizeProviderRuleTier(sample?.provider_rule_tier);
+  const hasProviderRule = providerRuleTier === "exclusive" ||
+    providerRuleTier === "preferred" ||
+    providerRuleTier === "fallback";
   return {
     provider_id: normalizeNonEmptyString(sample?.provider_id),
     account_id: normalizeNonEmptyString(sample?.account_id),
     route_id: normalizeNonEmptyString(sample?.route_id),
+    provider_rule_id: hasProviderRule
+      ? normalizeNonEmptyString(sample?.provider_rule_id)
+      : null,
+    provider_rule_mode: hasProviderRule
+      ? normalizeNonEmptyString(sample?.provider_rule_mode)
+      : null,
+    provider_rule_tier: providerRuleTier,
     config_revision: Number.isSafeInteger(sample?.config_revision)
       ? sample.config_revision
       : null,
@@ -23466,6 +23582,7 @@ async function handleStreaming({
   canProviderPoolSwitch = null,
   isProviderPoolAffinityStateNotFoundPayload = null,
   providerPoolAffinityDiscovery = false,
+  preserveProviderPoolAffinityPreviousResponseId = false,
   onProviderPoolAffinitySuccess = null,
   stripProviderPoolSetCookie = false,
 }) {
@@ -24000,6 +24117,7 @@ async function handleStreaming({
           finalRuleMatch.mode === INTERCEPT_RULE_MODE_REASONING_TOKENS &&
           shouldIntercept &&
           canReturnBlockedStatus &&
+          !preserveProviderPoolAffinityPreviousResponseId &&
           requestTracking?.request_kind !== REQUEST_KIND_CONTEXT_COMPACTION &&
           isResponsesPath(pathname) &&
           requestTracking?.guardRetryRemaining > 0;
@@ -24282,6 +24400,7 @@ async function handleStreaming({
         streamAction === STREAM_ACTION_CONTINUATION_RECOVERY &&
         shouldIntercept &&
         canReturnBlockedStatus &&
+        !preserveProviderPoolAffinityPreviousResponseId &&
         requestTracking?.request_kind !== REQUEST_KIND_CONTEXT_COMPACTION &&
         isResponsesPath(pathname) &&
         requestTracking?.guardRetryRemaining > 0;
@@ -25016,14 +25135,34 @@ async function proxyRequestTracked(runtime, req, res) {
           providerPoolAffinityContext?.mode === "discover"
             ? providerPoolAffinityContext.constraint
             : null;
+        providerPoolRequestTask.affinityOrigin = providerPoolAffinityContext?.mode === "hit"
+          ? "binding_hit"
+          : providerPoolAffinityContext?.mode === "discover"
+            ? "discovery_constraint"
+            : null;
         markRequestLinkPhase(requestTracking.request_link_entry, "dispatch_waiting");
+        const compositeLeaseOptions = {
+          excludedCandidateIds: excludedProviderPoolCandidateIds,
+          signal: abortController.signal,
+        };
+        if (providerPoolAffinityContext?.mode === "discover") {
+          compositeLeaseOptions.refreshRequestTask = (requestTask, waiterRuntime) => {
+            refreshProviderPoolAffinityDiscoveryContext(
+              providerPoolAffinityContext,
+              waiterRuntime,
+              requestTask,
+            );
+            providerPoolAffinityContext.constraint =
+              providerPoolAffinityContext.candidates[0] || null;
+            requestTask.affinity = providerPoolAffinityContext.constraint;
+            requestTask.affinityOrigin = "discovery_constraint";
+            return requestTask;
+          };
+        }
         const leaseResult = await acquireCompositeLease(
           currentProviderPoolRuntime,
           providerPoolRequestTask,
-          {
-            excludedCandidateIds: excludedProviderPoolCandidateIds,
-            signal: abortController.signal,
-          },
+          compositeLeaseOptions,
         );
         if (leaseResult.lease) {
           if (
@@ -25458,6 +25597,8 @@ async function proxyRequestTracked(runtime, req, res) {
               isCurrentProviderPoolAffinityStateNotFound,
             providerPoolAffinityDiscovery:
               providerPoolAffinityContext?.mode === "discover",
+            preserveProviderPoolAffinityPreviousResponseId:
+              Boolean(providerPoolAffinityContext?.previousResponseId),
             onProviderPoolAffinitySuccess:
               commitCurrentProviderPoolAffinitySuccess,
             stripProviderPoolSetCookie: Boolean(providerPoolLease),

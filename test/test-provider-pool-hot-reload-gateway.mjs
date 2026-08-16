@@ -158,7 +158,15 @@ function buildProviderPool(upstreamPort, secret, limits = {}) {
       max_provider_switches_per_round: 0,
       max_provider_switches_per_request: 0,
     },
-    model_routing: { enabled: false },
+    model_routing: {
+      enabled: true,
+      provider_rules: [{
+        id: "hot-rule-v1",
+        requested_model: "gpt-hot-reload",
+        mode: "exclusive",
+        provider_ids: ["provider-a"],
+      }],
+    },
     cooldown: { enabled: false },
     circuit_breaker: { enabled: false },
     stateful_affinity: {
@@ -295,6 +303,7 @@ async function run() {
     loweredPool.upstream_fetch_concurrency.limit = 1;
     loweredPool.providers[0].max_concurrency = 1;
     loweredPool.providers[0].accounts[0].max_concurrency = 1;
+    loweredPool.model_routing.provider_rules[0].id = "hot-rule-v2";
     const lowerResult = await postConfig(
       origin,
       beforeLower.config.config_revision,
@@ -329,6 +338,18 @@ async function run() {
     const afterLower = await readStatus(origin);
     assert(afterLower.config.config_revision === loweredRevision, "waiter 必须使用降低 cap 后的 revision");
     assert(afterLower.provider_pool_runtime.global.inflight === 0, "cap 场景结束后 global inflight 应归零");
+    const hotRuleSamples = afterLower.reasoning_behavior?.recent_samples || [];
+    assert(
+      hotRuleSamples.filter((sample) => sample.provider_rule_id === "hot-rule-v1").length === 2,
+      "热更新前已经取得的两个 physical lease 必须保留旧 rule snapshot",
+    );
+    assert(
+      hotRuleSamples.some((sample) =>
+        sample.provider_rule_id === "hot-rule-v2" &&
+        sample.provider_rule_mode === "exclusive" &&
+        sample.provider_rule_tier === "exclusive"),
+      "runtime replacement 唤醒的 waiter 必须从新 snapshot 重新计算 rule",
+    );
 
     const identityOld = track(postResponse(origin, "identity-old"));
     await waitFor(
@@ -405,6 +426,23 @@ async function run() {
     const finalText = JSON.stringify(finalStatus);
     assert(!finalText.includes(oldSecret) && !finalText.includes(newSecret), "status 不得泄露 credential");
     assert(!finalText.includes("RuntimeIdentity"), "status 不得泄露 runtime identity");
+
+    const disabledRoutingPool = JSON.parse(JSON.stringify(finalStatus.config.provider_pool));
+    disabledRoutingPool.model_routing.enabled = false;
+    const disableRouting = await postConfig(
+      origin,
+      finalStatus.config.config_revision,
+      disabledRoutingPool,
+      { op: "keep" },
+    );
+    assert(disableRouting.response?.status === 200, "关闭 model routing 失败: " + disableRouting.text);
+    const defaultResult = await postResponse(origin, "rule-disabled-default");
+    assert(defaultResult.response?.status === 200, "关闭规则后的默认 dispatch 失败");
+    const disabledStatus = await readStatus(origin);
+    const defaultSample = disabledStatus.reasoning_behavior?.recent_samples?.[0];
+    assert(defaultSample?.provider_rule_id === null, "关闭规则后 rule id 必须恢复 null");
+    assert(defaultSample?.provider_rule_mode === null, "关闭规则后 rule mode 必须恢复 null");
+    assert(defaultSample?.provider_rule_tier === "default", "关闭规则后 tier 必须恢复 default");
 
     console.log("PASS provider pool hot reload gateway on isolated port " + gatewayPort);
   } finally {

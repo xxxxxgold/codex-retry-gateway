@@ -5,6 +5,49 @@
 - 早期排错记录里出现的 `guard_retry_attempts=3` 是历史默认；当前项目默认以 `gateway.mjs`、`config.example.json`、`README.md` 和 `build.md` 为准，默认值已经调整为 `5`。
 - `stream_action=continuation_recovery` 只让 `reasoning_tokens` 主规则命中的 Responses 流式请求进入安全续写；`final_answer_only_high_xhigh` 实验规则即使选择该动作，也只共用 `guard_retry_attempts` 做普通内部重试/最终拦截。
 
+## 2026-08-16 显式路由的 Affinity discovery 必须动态重算且隔离公平状态
+
+### 现象
+
+- fallback rule 的 preferred Provider A 有 A1/A2 两个不同且当前可 dispatch 的状态域时，旧 discovery 会产生 `A1 preferred -> B fallback -> A2 preferred`，在 A1 返回 state-not-found 后过早访问 B。
+- discovery 请求因容量或健康进入同一 runtime 的 waiter 后，gateway/runtime 曾冻结第一次 concrete constraint；A preferred 恢复或同 scope 的 A2 恢复时，waiter仍等待旧 B/A1。有效 binding hit 与 discovery 又曾依赖 `provider_rule_tier` 形状反推，来源合同不稳定。
+- weighted discovery 枚举本身使用副本，但随后对 frozen discovery constraint 取得真实 lease 时仍会缩小真实 `weightedActiveIds` 并删除其它 Provider credit；暂不可用和 reserve 拒绝路径也可能清空 active set，改变下一次普通 SWRR grant。
+- health `reserve()` 内部 refresh 可同步 wake waiter 并重入 scheduler。外层若继续提交 reserve 前的旧 fairness proposal，会重复选择同一 Provider、覆盖内层 credit/cursor；只比较 `nextLeaseId` 又漏掉“内层无 grant 但 active set 已变化”的情况，并可能泄漏 stale probe token。
+- 旧 Affinity ordering 对每个输出 scope 反复按 Provider 扫描剩余全表，合法 `128x256=32768` candidates 可走 `O(P*N^2)`；reservation rejection loop 也曾为每个 Provider 重扫全局候选表。
+- 带有效 `previous_response_id` 的 Affinity hit 命中 reasoning guard 时，旧流处理仍允许进入 continuation recovery；第二个真实 attempt 因内部 helper 删除该 ID 并追加 commentary marker，破坏了 Affinity 的不可变请求合同。
+- gateway 每次热更新都会创建新 runtime；即使只改根级 `provider_rules`，旧实现也会重新初始化 SWRR active set/credit、priority grant cursor 和 Provider account cursor，导致 rule metadata 更新重置公平历史。
+
+### 根因与处理
+
+- discovery 不能复用普通 dispatch 的“一 Provider 一个 account”压缩结果再按全局 priority 追加 remainder。现在先建立 Provider/scope 局部索引，依次输出当前可 dispatch preferred、当前可 dispatch fallback、暂不可 dispatch static remainder；相同 state scope 去重。不可用 preferred remainder 可排在可用 fallback 后，但仍可 dispatch preferred 绝不晚于 fallback。
+- gateway/runtime request task 新增仅内存的显式 `affinityOrigin=binding_hit|discovery_constraint|null`。binding hit 永远精确 pin 原 provider/account/route/model；只有 discovery waiter 注册同步 refresh hook，并在每次 wake 前用同一 runtime 重算 tier、concrete account 和候选顺序，同时保留已经明确拒绝的 state scopes。该字段不进入 public telemetry、binding 或落盘。
+- discovery 枚举与 concrete constraint 的 weighted selection 都在真实 SWRR state 副本上运行，成功、暂不可用和 reserve 拒绝均不改写真实 active set/credit。正常 dispatch/recovery 仍按 fixed-point SWRR，只有最终成功 reservation 才 commit。
+- 真实 runtime 为 selector mutation 维护私有 selection revision。health reserve 返回后发现 revision 变化时，立即释放本次 probe token并重新构建动态候选/tier；旧 proposal 不进入 rejection 集合，也不提交 credit/cursor/inflight。
+- Affinity discovery 用增量 account/provider selector，每个 candidate 的 scope 和动态 health decision 每次 discovery 只计算一次，不再走旧 `O(P*N^2)`。reservation loop 只预建一次 Provider-local 静态索引；每轮仍重新评估动态 health/cap/tier，因此 K 次连续拒绝的最坏边界有意保留为 `O(NK)`。
+- affinity 的每个上游 attempt 都从 immutable 客户端请求副本构造，`previous_response_id` 字节保持不变；进程内 binding 不持久化。continuation recovery 删除该字段的行为只作用于自己的内部续写副本，不属于 Affinity 路径。
+- `handleStreaming()` 显式接收本请求是否必须保留 Affinity previous ID，并在流中命中与 EOF 命中两条分支都禁用 continuation recovery；此时复用普通 guard retry 和原始 immutable body。无 previous ID 的普通 Responses 续写仍保留原语义。
+- runtime 工厂只在新旧 Provider Pool 除根级 `model_routing` 外深度等价时复制 weighted credit/active set、priority cursor 和逐 Provider account cursor；gateway 的管理热更新与惰性 replacement 都显式传入旧 runtime。Provider、账号、priority、weight、cap 或 Provider-local route 变化仍从新公平状态开始。
+
+### RED 与防回归命令
+
+- same-runtime waiter 的 RED 稳定报错为“同 runtime 恢复 preferred A 后必须刷新 discovery task 并立即授予 waiter”；gateway E2E 在修复前表现为只恢复 A 后仍被第一次冻结的 fallback B constraint 卡住。
+- reservation 索引 RED 曾报告 `reservation loop 不得重复扫描候选总表，实际 callback visits=261888`。health 重入 RED 锁定 weighted/priority 的实际 grant 序列、无 inner grant 的 active-set mutation，以及 stale probe token 必须释放。
+- Affinity continuation RED 稳定显示第二个真实 attempt 的 `previous_response_id` 实际为 `undefined`，预期为客户端 opaque ID；修复后两次 attempt 都保留 ID，第二轮也没有 commentary marker。
+- rule-only reload RED 稳定显示新 runtime 的 `weightedCredits` 实际为 `[]`，预期保留旧 runtime 的非零 credit；修复后 weighted/priority/account 三类 cursor 都保留，权重变化负例仍从零开始。
+- 以下是本缺陷的直接回归入口；必须使用当前工作区重新执行并记录结果，不能用本节历史 RED/修复记录替代本轮 PASS：
+
+```powershell
+node .\test\test-provider-pool-scheduler.mjs
+node .\test\test-provider-pool-affinity-runtime.mjs
+node .\test\test-provider-pool-hot-reload-runtime.mjs
+node .\test\test-responses-provider-affinity.mjs
+node .\test\test-provider-pool-leases-lifecycle.mjs
+node --check .\provider-pool-runtime.mjs
+node --check .\gateway.mjs
+```
+
+- pure runtime 用例覆盖 `128x256` candidates、Provider-local reservation 索引、显式 provenance、SWRR 零污染、same-runtime wake、selection revision 和 probe lifecycle；Responses E2E 使用临时 raw config/state、A/B 假上游和动态非 `4610` 端口覆盖 A/B tier 与 A1/A2 account 重算、B 零误派发、telemetry 一致和 `previous_response_id` UTF-8 字节保持。不得访问、停止或替换真实 `127.0.0.1:4610`。
+
 ## 2026-08-15 Provider 热更新、Responses 终态与 credential 脱敏必须共享 attempt snapshot
 
 ### 现象

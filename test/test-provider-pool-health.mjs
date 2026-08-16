@@ -155,13 +155,20 @@ function testScopedCooldownAndManualHalfOpen() {
     "同一精确 target 的重复人工解除必须幂等",
   );
 
+  const decisionBeforeProbe = getProviderPoolHealthDecision(runtime, accountTarget());
+  assert.equal(decisionBeforeProbe.allowed, true);
+  assert.equal(decisionBeforeProbe.requiresProbe, true);
   const firstProbe = tryAcquireProviderPoolHealthProbe(runtime, accountTarget());
   assert.equal(firstProbe.allowed, true);
   assert.equal(firstProbe.halfOpenProbe, true);
   assert(firstProbe.probeToken, "manual release 后必须发放探针 token");
   const concurrentProbe = tryAcquireProviderPoolHealthProbe(runtime, accountTarget());
   assert.equal(concurrentProbe.allowed, false);
-  assert.equal(concurrentProbe.reason, "half_open_probe_occupied");
+  assert.equal(
+    concurrentProbe.reason,
+    "half_open_probe_occupied",
+    "decision 后若其它 waiter 先占 probe，后续 reservation 必须允许 scheduler 重算候选",
+  );
 
   const success = recordProviderPoolHealthSuccess(runtime, {
     providerId: "provider-a",

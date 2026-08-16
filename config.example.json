@@ -20,7 +20,21 @@
       "max_provider_switches_per_request": 8
     },
     "model_routing": {
-      "enabled": false
+      "enabled": false,
+      "provider_rules": [
+        {
+          "id": "sol-exclusive",
+          "requested_model": "gpt-5.6-sol",
+          "mode": "exclusive",
+          "provider_ids": ["provider-a"]
+        },
+        {
+          "id": "luna-prefer-b",
+          "requested_model": "gpt-5.6-luna",
+          "mode": "fallback",
+          "provider_ids": ["provider-b"]
+        }
+      ]
     },
     "cooldown": {
       "enabled": true,
@@ -84,6 +98,36 @@
             "credential": {
               "type": "bearer",
               "api_key": "REPLACE_WITH_PROVIDER_API_KEY"
+            }
+          }
+        ]
+      },
+      {
+        "id": "provider-b",
+        "name": "Provider B",
+        "enabled": true,
+        "base_url": "https://api.backup.example.com/v1",
+        "priority": 20,
+        "weight": 1,
+        "max_concurrency": 4,
+        "state_namespace": "provider-b-project-x",
+        "cooldown_mode": "inherit",
+        "circuit_breaker_mode": "inherit",
+        "responses_state_not_found_codes": ["previous_response_not_found"],
+        "model_routing": {
+          "unmapped_policy": "passthrough",
+          "routes": []
+        },
+        "accounts": [
+          {
+            "id": "provider-b-account-1",
+            "name": "Account 1",
+            "enabled": true,
+            "max_concurrency": 4,
+            "state_scope_id": "provider-b-project-x",
+            "credential": {
+              "type": "bearer",
+              "api_key": "REPLACE_WITH_BACKUP_PROVIDER_API_KEY"
             }
           }
         ]

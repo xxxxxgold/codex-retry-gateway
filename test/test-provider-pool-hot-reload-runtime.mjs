@@ -21,7 +21,7 @@ function createPool(overrides = {}) {
       limit: overrides.globalLimit || 2,
     },
     selection: { mode: "priority_overflow" },
-    model_routing: { enabled: false },
+    model_routing: overrides.modelRouting || { enabled: false, provider_rules: [] },
     providers: [
       {
         id: "provider-a",
@@ -44,6 +44,32 @@ function createPool(overrides = {}) {
       },
     ],
   };
+}
+
+function createFairnessPool(mode) {
+  const result = createPool({ globalLimit: 4, providerLimit: 4, accountLimit: 2 });
+  const providerA = result.providers[0];
+  providerA.priority = 1;
+  providerA.weight = 1;
+  providerA.accounts.push({
+    ...structuredClone(providerA.accounts[0]),
+    id: "account-a-2",
+    state_scope_id: "provider-a-state-2",
+  });
+  const providerB = structuredClone(providerA);
+  providerB.id = "provider-b";
+  providerB.base_url = "https://provider-b.example/v1";
+  providerB.state_namespace = "provider-b-state";
+  providerB.weight = 3;
+  providerB.accounts = providerB.accounts.map((account, index) => ({
+    ...account,
+    id: `account-b-${index + 1}`,
+    state_scope_id: `provider-b-state-${index + 1}`,
+    credential: { type: "bearer", api_key: `provider-b-key-${index + 1}` },
+  }));
+  result.selection = { mode };
+  result.providers = [providerA, providerB];
+  return result;
 }
 
 function requestTask(id) {
@@ -165,6 +191,15 @@ function testDisableDeleteLifecycleRotatesIdentityWithoutRevisionChurn() {
     requested_model: "gpt-5.6-sol",
     routed_model: "gpt-5.6-terra",
   }];
+  tuningOnlyPool.model_routing = {
+    enabled: true,
+    provider_rules: [{
+      id: "sol-exclusive-a",
+      requested_model: "gpt-5.6-sol",
+      mode: "exclusive",
+      provider_ids: ["provider-a"],
+    }],
+  };
   const tuningRuntime = createProviderPoolRuntime(tuningOnlyPool, {
     configRevision: 21,
     sharedState,
@@ -177,8 +212,13 @@ function testDisableDeleteLifecycleRotatesIdentityWithoutRevisionChurn() {
   assert.equal(
     tuningRuntime.providers[0].accounts[0].runtimeIdentity,
     initialAccountIdentity,
-    "priority/weight/cap/route 热更新不得轮换 account identity",
+    "priority/weight/cap/route/provider rule 热更新不得轮换 account identity",
   );
+  const tuningLease = tryAcquireCompositeLease(tuningRuntime, requestTask("rule-tuning"));
+  assert.equal(tuningLease.lease?.providerRuleId, "sol-exclusive-a");
+  assert.equal(tuningLease.lease?.providerRuleMode, "exclusive");
+  assert.equal(tuningLease.lease?.providerRuleTier, "exclusive");
+  releaseCompositeLease(tuningRuntime, tuningLease.lease);
 
   retireProviderPoolRuntime(tuningRuntime, "runtime_replaced");
   const disabledPool = structuredClone(tuningOnlyPool);
@@ -253,10 +293,124 @@ function testDisableDeleteLifecycleRotatesIdentityWithoutRevisionChurn() {
   );
 }
 
+function testRuleOnlyReloadPreservesFairnessState() {
+  const weightedSharedState = createProviderPoolSharedState();
+  const weightedPool = createFairnessPool("weighted_share");
+  const weightedRuntime = createProviderPoolRuntime(weightedPool, {
+    configRevision: 30,
+    sharedState: weightedSharedState,
+  });
+  const weightedLease = tryAcquireCompositeLease(
+    weightedRuntime,
+    requestTask("weighted-before-rule-reload"),
+  ).lease;
+  assert(weightedLease, "weighted fixture 必须先获得真实 lease");
+  releaseCompositeLease(weightedRuntime, weightedLease);
+  assert.equal(weightedRuntime.weightedActiveIds.size, 2);
+  assert(
+    [...weightedRuntime.weightedCredits.values()].some((credit) => credit !== 0),
+    "weighted fixture 必须先形成非零历史 credit",
+  );
+  const weightedCreditsBefore = [...weightedRuntime.weightedCredits];
+  const weightedActiveIdsBefore = [...weightedRuntime.weightedActiveIds];
+  const weightedAccountCursorsBefore = new Map(
+    weightedRuntime.providers.map((provider) => [provider.id, provider.accountCursor]),
+  );
+
+  const weightedRuleOnlyPool = structuredClone(weightedPool);
+  weightedRuleOnlyPool.model_routing = {
+    enabled: true,
+    provider_rules: [{
+      id: "sol-exclusive-weighted",
+      requested_model: "gpt-5.6-sol",
+      mode: "exclusive",
+      provider_ids: ["provider-a", "provider-b"],
+    }],
+  };
+  const weightedRuleOnlyRuntime = createProviderPoolRuntime(weightedRuleOnlyPool, {
+    configRevision: 31,
+    sharedState: weightedSharedState,
+    previousRuntime: weightedRuntime,
+  });
+  retireProviderPoolRuntime(weightedRuntime, "runtime_replaced");
+  assert.deepEqual(
+    [...weightedRuleOnlyRuntime.weightedCredits],
+    weightedCreditsBefore,
+    "仅更新 provider_rules 不得清空 SWRR credit",
+  );
+  assert.deepEqual(
+    [...weightedRuleOnlyRuntime.weightedActiveIds],
+    weightedActiveIdsBefore,
+    "仅更新 provider_rules 不得清空 SWRR active set",
+  );
+  assert.deepEqual(
+    new Map(weightedRuleOnlyRuntime.providers.map(
+      (provider) => [provider.id, provider.accountCursor],
+    )),
+    weightedAccountCursorsBefore,
+    "仅更新 provider_rules 不得重置 Provider account cursor",
+  );
+
+  const changedWeightPool = structuredClone(weightedRuleOnlyPool);
+  changedWeightPool.providers[0].weight += 1;
+  const changedWeightRuntime = createProviderPoolRuntime(changedWeightPool, {
+    configRevision: 32,
+    sharedState: weightedSharedState,
+    previousRuntime: weightedRuleOnlyRuntime,
+  });
+  retireProviderPoolRuntime(weightedRuleOnlyRuntime, "runtime_replaced");
+  assert.equal(changedWeightRuntime.weightedCredits.size, 0);
+  assert.equal(changedWeightRuntime.weightedActiveIds.size, 0);
+  assert(
+    changedWeightRuntime.providers.every((provider) => provider.accountCursor === 0),
+    "Provider 权重变化必须从新的公平状态开始",
+  );
+
+  const prioritySharedState = createProviderPoolSharedState();
+  const priorityPool = createFairnessPool("priority_overflow");
+  const priorityRuntime = createProviderPoolRuntime(priorityPool, {
+    configRevision: 40,
+    sharedState: prioritySharedState,
+  });
+  const priorityLease = tryAcquireCompositeLease(
+    priorityRuntime,
+    requestTask("priority-before-rule-reload"),
+  ).lease;
+  assert(priorityLease, "priority fixture 必须先获得真实 lease");
+  releaseCompositeLease(priorityRuntime, priorityLease);
+  const priorityCursorBefore = [...priorityRuntime.priorityLastGrantIndexes];
+  const priorityAccountCursorsBefore = new Map(
+    priorityRuntime.providers.map((provider) => [provider.id, provider.accountCursor]),
+  );
+  assert.equal(priorityCursorBefore.length, 1);
+
+  const priorityRuleOnlyPool = structuredClone(priorityPool);
+  priorityRuleOnlyPool.model_routing = structuredClone(weightedRuleOnlyPool.model_routing);
+  const priorityRuleOnlyRuntime = createProviderPoolRuntime(priorityRuleOnlyPool, {
+    configRevision: 41,
+    sharedState: prioritySharedState,
+    previousRuntime: priorityRuntime,
+  });
+  retireProviderPoolRuntime(priorityRuntime, "runtime_replaced");
+  assert.deepEqual(
+    [...priorityRuleOnlyRuntime.priorityLastGrantIndexes],
+    priorityCursorBefore,
+    "仅更新 provider_rules 不得重置 priority grant cursor",
+  );
+  assert.deepEqual(
+    new Map(priorityRuleOnlyRuntime.providers.map(
+      (provider) => [provider.id, provider.accountCursor],
+    )),
+    priorityAccountCursorsBefore,
+    "priority 模式的 Provider account cursor 也必须保留",
+  );
+}
+
 async function run() {
   await testSharedHardCapsAcrossRevisions();
   testRuntimeIdentityDrainingAndCleanup();
   testDisableDeleteLifecycleRotatesIdentityWithoutRevisionChurn();
+  testRuleOnlyReloadPreservesFairnessState();
   console.log("PASS provider pool hot reload runtime");
 }
 

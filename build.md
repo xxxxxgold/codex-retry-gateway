@@ -98,7 +98,7 @@ http://127.0.0.1:4610/__codex_retry_gateway/ui
 - 查看最近 7 天、全局最多 2000 条的 gateway 拦截报错；按 Codex session 聚合并展开结构化 attempt 明细。含 gateway 实际接管的上游 JSON/SSE 错误预览时，可点“查看返回”查看每条最多 `64 KiB` 的未脱敏前缀、原始字节数、截断和传输结束状态；写盘异常时不影响代理主链
 - 查看本次启动以来的实时日志
 - 分开查看 reasoning 规则的降智拦截总数/占比，以及流式/非流式错误重试拦截次数
-- 管理 provider/account、priority、weight、四级并发、精确模型路由、state namespace 和 write-only Bearer credential 操作
+- 管理 provider/account、priority、weight、四级并发、Provider 内精确模型改写、state namespace 和 write-only Bearer credential 操作
 - 切换 `priority_overflow` / `weighted_share`，设置真实 fetch 与 provider/account hard cap、切换预算和 `1..100` admission waiter 上限
 - 独立开关 cooldown、circuit breaker、模型路由与 Responses affinity；查看 inflight、dispatch waiting、cooldown、breaker、half-open、恢复和 draining
 - 对精确 provider/account/route scope 立即解除 cooldown 或 breaker；解除进入单探针 half-open，不提供 reset-all
@@ -192,11 +192,13 @@ reasoning 统计落盘说明：
 - Pool 模式只允许 loopback。每次真实 fetch 都删除客户端 `authorization` / `proxy-authorization` 等受管认证 header 和 Cookie，再注入 selected account 的 Bearer credential；Pool lease response 删除 Set-Cookie，legacy 模式正向保留 Cookie/Set-Cookie。status/config/UI/log 不得返回 raw credential；上游回显 selected key 时在任何 parser/观测/客户端写出前替换，替换边界新合成的完整 key 继续移除，并删除失效的长度、digest、validator 与 range header。Pool 上游 `206 Partial Content` 会先取消正文，再返回 `502 provider_pool_partial_content_unsupported`，不改成 `200`、不隐式切换候选。
 - `priority_overflow` 按 priority 数值从小到大溢出；同 tier 使用 provider normalized least-load 与成功 grant 后的稳定轮转。`weighted_share` 使用 fixed-point recovery SWRR，只有 reservation 成功才提交 credit；冷却/熔断候选立即移除并对剩余候选重新归一，恢复只影响未来 dispatch。
 - logical request、global fetch、provider、account 是四套独立 lease。retry wait 只持 logical lease；真实 fetch lease 覆盖 non-stream 完整 body 或 SSE clean EOF/cancel cleanup，主动 cancel/abort 等待完成或最多 1000ms 的有界 cleanup 点，并在 retry delay 前幂等释放。
-- cooldown 与 circuit breaker 独立开关，人工解除进入单探针 half-open。模型路由只做可关闭的 exact mapping，每次 attempt 从 immutable requested model 重新计算。
+- cooldown 与 circuit breaker 独立开关，人工解除进入单探针 half-open。`provider_pool.model_routing.enabled` 同时控制两层路由：根级 `provider_rules` 先以大小写敏感 exact model 选择 Provider tier，候选 Provider 再执行本地 exact model 改写；关闭时两层都不介入。
+- `exclusive` 只允许规则列出的 Provider；`fallback` 在列出的 `preferred` 候选全部因静态条件、容量、健康或本轮排除不可调度后，才进入未列 Provider 的 `fallback` tier。`provider_ids` 数组顺序不表示 priority/weight；tier 收敛后再复用既有 priority/SWRR。每次 attempt 都从 immutable requested model 重新计算本地 route，禁止链式改写。
 - 无状态请求在 delivery commit 前遇到结构化 auth/model/capacity、429、408/425、5xx、HTTP 200 SSE 中可归类的结构化 failure 或写前断流时，可使用独立 switch budget 快切其它 candidate；任意 `response.failed` 本身不触发快切。switch 不消耗六组 policy/guard retry，已输出 progress 后只记录 future health，不重放。
 - Responses SSE 只有 HTTP 2xx、`response.completed`、无 failed/incomplete/inspection 残留、clean EOF 且 client 未 abort 时才 bind 并记 health success；`[DONE]` 只是可选 framing。
-- Responses affinity 只在进程内维护；省略 `state_scope_id` 时默认 account ID，只有显式相同 scope 才共享状态域。hit 固定 provider/account/routed model。miss/stale discovery 原样保留 `previous_response_id`；weighted discovery 与下一普通 SWRR grant 同序但不消耗真实 credit。只有明确 state-not-found 才进入下一状态域，全部不识别时返回 `409 response_affinity_unresolved`。
-- provider-pool config 保存先校验 `expected_revision` 和每账号 credential op，再原子写 raw `config.json`、发布 immutable runtime snapshot并唤醒 scheduler。降 cap、换 key、禁用/删除资源不抢占在途 fetch/SSE，旧 identity 进入 draining。
+- Responses affinity 只在进程内维护；省略 `state_scope_id` 时默认 account ID，只有显式相同 scope 才共享状态域。有效 hit 优先于全局规则，固定 provider/account/route/routed model 并记录 `affinity/null/null`；miss/stale discovery 才按当前规则，且原样保留 `previous_response_id`。weighted discovery 与下一普通 SWRR grant 同序但不消耗真实 credit。只有明确 state-not-found 才进入下一状态域，全部不识别时返回 `409 response_affinity_unresolved`。
+- 每个真实 attempt 的 `provider_rule_id/provider_rule_mode/provider_rule_tier` 进入 request-link 详情和 status recent samples；tier 只允许 `exclusive|preferred|fallback|default|affinity` 且永不为 `null`，`default|affinity` 的 ID/mode 必须为 `null`。
+- provider-pool config 保存先校验完整 `provider_rules`、`expected_revision` 和每账号 credential op，再原子写 raw `config.json`、发布 immutable runtime snapshot 并唤醒 scheduler。规则热更新、降 cap、换 key、禁用/删除资源只影响未来 dispatch、waiter/retry 和新 discovery，不抢占在途 lease/fetch/SSE，也不因 rule metadata 轮换 runtime/health/Affinity identity。
 
 并发与日志说明：
 
@@ -268,8 +270,29 @@ node --check .\scripts\test-gateway-e2e.mjs
 node --check .\scripts\test-install-restore.mjs
 node --check .\scripts\test-launch-ui.mjs
 node --check .\scripts\test-launch-ui-unix.mjs
+Get-Content -Raw -Encoding UTF8 .\config.example.json | ConvertFrom-Json | Out-Null
 git diff --check
 ```
+
+显式模型供应商路由的定向门禁必须按下面顺序串行执行；最后一项涉及进程生命周期，不能与其它 gateway 测试并行：
+
+```powershell
+node .\test\test-provider-pool-config-security.mjs
+node .\test\test-provider-pool-scheduler.mjs
+node .\test\test-provider-pool-model-routing.mjs
+node .\test\test-provider-pool-hot-reload-runtime.mjs
+node .\test\test-provider-pool-hot-reload-gateway.mjs
+node .\test\test-responses-provider-affinity.mjs
+node .\test\test-provider-pool-leases-lifecycle.mjs
+```
+
+直接覆盖说明：
+
+- `test-provider-pool-scheduler.mjs` 锁定 fallback discovery 的可调度 preferred/fallback/remainder 顺序、`binding_hit|discovery_constraint|null` 内部 provenance、discovery constraint 对真实 SWRR active set/credit 的零修改、每次 wake 的 tier/account 重算、health reserve 同步重入后的 selection revision 重选与 probe token 释放，以及 `128x256` discovery 和 Provider-local reservation 索引边界。
+- `test-responses-provider-affinity.mjs` 使用隔离 gateway 锁定同一 runtime 的 A preferred/B fallback 与 A1/A2 shared-scope waiter 重选、fallback preferred 多状态域先行、B 零误派发、request-link/status 与实际 lease 一致，以及每个 attempt 的 `previous_response_id` UTF-8 字节保持。
+- `test-provider-pool-hot-reload-runtime.mjs`、`test-provider-pool-hot-reload-gateway.mjs` 继续覆盖 runtime replacement 与旧 lease；它们不能替代上面的 same-runtime wake 回归。`test-provider-pool-affinity-runtime.mjs` 继续覆盖进程内 binding 原子性和零持久化边界。
+
+以上是直接回归入口和覆盖合同，不等于本轮已经执行或通过所有 broad tests。每次交付都必须按实际运行结果逐项记录 PASS/FAIL/BLOCKED；不得用历史 PASS、源码审查或局部命令替代本轮证据。
 
 这些 E2E 会创建和清理临时 gateway、PID 文件与健康端口，必须按上面顺序串行执行，不要并行运行 `test-launch-ui.mjs` 与其它进程生命周期测试。四个 provider-pool 纯状态测试先运行且不启动进程；其余 provider-pool gateway/UI tests 全部使用临时 raw config/state、A/B/C 假上游和动态非 `4610` 端口，并在 `finally` 中清理。`test-provider-pool-model-routing.mjs` 还覆盖 HTTP 401、结构化 auth/model/capacity、HTTP 200 SSE 中可归类的结构化 failure 和写前 `terminated` 的即时切换，断言旧 policy/guard budget 不增加，并覆盖写出 progress 后零重放。`test-provider-pool-leases-lifecycle.mjs` 使用临时 Node preload 延迟 source `reader.cancel()`，同时覆盖 affinity bypass 在第二次 source `read()` 抛出 `TypeError("terminated")` 的异常路径，断言底层 cleanup gate 放行前后继真实 fetch 不能越过 physical cap。`test-root-gateway-control.mjs` 专门覆盖根目录 `start.cmd/stop.cmd -> one-click-gateway.ps1` 控制链，使用临时 Codex 配置、临时状态目录、假上游和动态端口，并明确拒绝 `4610`；同时校验 PowerShell 5.1 回退、上游透传、state 丢失后的原 PID 复用、state/PID 同时丢失后的 runtime PID 恢复、错误 live PID 与错误备份拒绝、精确恢复来源、配置恢复以及 PID/state/端口清理。`test-upstream-error-policy.mjs` 使用独立假上游验证任意非 Capacity 502/503、其它 4xx/5xx、根层与嵌套 `error.message`、SSE `response.failed`/`event:error`、Capacity/429 优先级、六组独立预算、固定间隔、耗尽透传原正文、已写流式内容后禁止重放，以及 transport `fetch failed` 在策略关闭、1/2 次配置重试、耗尽、列表外路径、等待中断连和 deadline 无法容纳间隔时的真实 attempt/failed/metrics 契约；同时覆盖 request-link 终态、配置 API 部分更新、稀疏配置默认值、旧 502 动作重启保持、六组管理页开关/禁用联动/保存 payload/服务端回填/摘要行为和规则卡片可收缩 CSS 布局契约。测试默认使用动态空闲端口并拒绝 `4610`，同时校验 health 的 `process_id`。`test-install-restore.mjs` 还覆盖 Windows 旧策略迁移时超过 Int32 的安全整数预算。`test-launch-ui.mjs` 的成功复用迁移额外放入 24 层 top-level future config sentinel，断言 PowerShell raw clone、canonical compare 与写回不会截断未知字段。`test-pre-dispatch-client-disconnect.mjs` 通过临时 preload 只延迟一次本地 `state.json` 读取，验证客户端在真实 fetch 前断开时，上游请求、代理总数、active、attempt 和 retry 均不增加，请求链接仍按 `client_disconnected` 收口。`test-request-links.mjs` 覆盖 preparing/running/completed/failed、Responses/Chat Completions 的 input、cached input/cache creation/reasoning/output/total Token、列表输入扣除缓存、缺失 Token 子字段省略、双 HTTP 标签与三表统一列顺序、请求表并发取同一 request-links 快照且不被 status attempt 指标覆盖、TPS、429 与 transport 配置化重试的逐 attempt 详情、429 重试恢复与耗尽透传失败状态、413 本地拒绝、详情 API、请求/响应正文的预览层不做通用字段级二次脱敏与 64 KiB 截断、截断字节计数、JSON/SSE `data:` 格式化、英文 Token/max 文案、页面展示全部已保留条目、不再发送 UI `limit`、100 条终态滚动上限、正在请求条目优先保留、同一快照 `active_count` 与中文 UI 结构；默认使用动态空闲端口，也可通过 `REQUEST_LINKS_TEST_PORT=4611` 固定到隔离端口，且会明确拒绝 `4610` 并校验 health 的 `process_id` 必须属于本次测试子进程。`test-request-concurrency-queue.mjs` 使用临时 config/state、假上游和动态非 `4610` 端口，覆盖默认 `true/15`、全局 FIFO、运行中 `2 -> 4 -> 1` 的升降上限、关闭后的即时 FIFO 排空与新请求直通、严格配置校验、默认 100 个 waiter 被接纳且第 101 个立即返回 `503 gateway_queue_full`、无 gateway queue timeout、`queue_offset` 分页、普通 bypass 路径受槽位、队列饱和时 health/status/config 管理面可用、HTTP 503 重试等待持续占用外层槽位、排队断开零 attempt/零 upstream，以及 restore 驱动的 shutdown 对 queued waiter 返回 `503 gateway_shutting_down`；它在 `finally` 中回收 gateway、假上游和临时目录。如果系统有多个 Node 版本，先用 `Get-Command node` 和 `node --version` 确认实际运行的是 Node.js 18+；不要把某台机器的 Codex runtime 绝对路径写进共享命令。
 

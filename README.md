@@ -255,7 +255,7 @@ http://127.0.0.1:4610/__codex_retry_gateway/ui
 - 开关 `log_match`
 - 开关请求并发上限，并设置 `max_concurrent_requests` 的有效范围 `1..64`；默认开启、默认上限 `15`
 - 在“正在请求”下方按页查看“排队中”请求的 FIFO 位置、等待时长和入队时间；关闭上限后页面显示“不限”并立即放行既有 waiter
-- 热添加、编辑、启用、禁用或删除 provider/account，设置 priority、weight、provider/account 并发、状态域、精确模型路由和 write-only Bearer 密钥操作
+- 热添加、编辑、启用、禁用或删除 provider/account，设置 priority、weight、provider/account 并发、状态域、Provider 内精确模型改写和 write-only Bearer 密钥操作
 - 在 `priority_overflow` 与 `weighted_share` 之间切换；设置全局真实 fetch 并发、每轮/每请求切换预算，以及 `1..100` 的 admission waiter 上限
 - 独立开关 cooldown、circuit breaker、模型路由和 Responses affinity，查看 provider/account/route 的 inflight、排队、cooldown、breaker、half-open、恢复和 draining 状态
 - 按精确 provider/account/route scope 立即解除 cooldown 或 breaker；解除只进入单探针 half-open，不提供默认“全部解除”
@@ -418,6 +418,7 @@ Pool 模式当前只允许 loopback 部署。客户端可以携带任意 Authori
 
 - `priority` 数值越小越优先。`priority_overflow` 会在高优先级 provider 满载、冷却、熔断或无可用账号时向下一候选溢出；同 priority provider 按 `(inflight + 1) / effective_concurrency` 选择 normalized least-load，并在成功 grant 后稳定轮转。
 - `weighted_share` 只在同一最高可调度 priority tier 内按确定性 SWRR 分配。恢复阶段使用 `weight * recovery_factor_bps` 的 fixed-point credit；只有 health/composite reservation 成功才提交 credit，失败 reservation 不改变公平状态。B 冷却或熔断后立即移出候选，A/C 的有效权重重新归一；B 恢复只影响未来 dispatch，不抢占正在运行的请求。
+- health reserve 可能在同一同步调用栈内唤醒其它 waiter。scheduler 使用内部 selection revision 识别 reserve 前 proposal 是否已经过期；过期 proposal 会先释放已取得的 half-open probe token，再按最新容量、健康、tier 和公平状态重选。只有最终成功 reservation 才提交 SWRR credit、priority/account 游标和真实 fetch 计数。
 - 外层 logical request、全局真实 fetch、provider 和 account 是四套独立 hard cap。retry wait 继续持有 logical lease，但不占 global/provider/account lease；SSE 主动 cancel/abort 会等待 cleanup 完成或最多 1000ms 的有界 cleanup 点后才释放 physical lease。
 - admission waiter 默认最多 100，可在 `1..100` 内调低。已接纳 waiter 没有 gateway timeout，会一直等到获准、客户端断开或 gateway shutdown；队列已满时立即返回 `503 gateway_queue_full`，且不读取完整正文、不创建 attempt、不调用上游。
 
@@ -425,13 +426,21 @@ Pool 模式当前只允许 loopback 部署。客户端可以携带任意 Authori
 
 - cooldown 与 circuit breaker 是两个独立热开关。401/key error 只冷却 account，429 默认先冷却 account，model/capacity error 只冷却 route，满足阈值的 transport/5xx 才打开 provider breaker。
 - 人工立即解除 cooldown/breaker 会进入只允许一个真实 probe 的 half-open；成功后 provider 按 25%/50%/75%/100% 渐进恢复，失败则重新打开。
-- `provider_pool.model_routing.enabled` 可随时关闭。开启时只做 provider 内精确 `requested_model -> routed_model` 映射；例如 A 可把 `gpt-5.6-sol` 改成 `gpt-5.6-terra`。切到 B 时仍从客户端不可变的原始 model 重新计算，不会链式映射 A 的结果。
+- `provider_pool.model_routing.enabled` 是两层模型路由的共同热开关。关闭时忽略全局 `provider_rules` 和每个 Provider 内的模型改写，所有未受 Affinity 约束的新 dispatch 使用 `default` tier 与客户端原始 model。
+- 第一层 `provider_pool.model_routing.provider_rules` 以大小写敏感的 exact `requested_model` 选择 Provider 集合。`exclusive` 只允许 `provider_ids` 中的 Provider；`fallback` 优先使用其中当前可调度的 `preferred` 候选，全部因静态条件、容量、健康或本轮排除不可用时才进入未列 Provider 的 `fallback` tier。`provider_ids` 的数组顺序不表示 priority 或 weight；tier 收敛后才复用 Provider 的 priority、SWRR、账号 least-load、健康与并发规则。
+- 第二层在每个候选 Provider 内执行 exact `requested_model -> routed_model` 改写；例如 A 可把 `gpt-5.6-sol` 改成 `gpt-5.6-terra`。每次 attempt 都从客户端不可变的原始 model 重新计算，切换到 B 时不会链式使用 A 的改写结果。
 - 无状态请求在尚未向客户端交付时，HTTP 401/结构化 auth、model、capacity、429、408/425、5xx，以及 HTTP 200 SSE 中可归类为 auth、model、capacity、429 或 5xx 的结构化 failure 或写前断流都可直接切下一个 candidate。任意 `response.failed` 不是单独的快切凭据。该 switch 使用独立预算，不消耗六组 error-policy 或 guard retry；已经输出 progress 后只记录未来 health，不切换、不重放、不拼接第二轮。
 - Responses SSE 只有在 HTTP 2xx、观察到 `response.completed`、没有 `response.failed` / `response.incomplete`、inspection 无截断或超限残留、clean EOF 且客户端未 abort 时，才建立 affinity binding 并记 health success；`[DONE]` 只是可选 framing。失败、incomplete 或截断流不会因 HTTP 200 被误记成功；仍可归类的结构化 family 按原 scope 记失败，其余保持 `no_change`。
 
-Responses affinity 仅保存在当前进程内存，不写 config、state、analytics 或其它文件。同一 provider 下省略 `state_scope_id` 的账号默认各自使用 account ID，只有显式写成相同 scope 才共享状态域。命中时固定原 provider/account/routed model；miss/stale discovery 的每个候选都原样收到客户端 `previous_response_id`，网关不会删除、置空或改写它。`weighted_share` discovery 使用冻结的 credit 副本，首候选与下一次普通 weighted grant 一致但不消耗运行时 credit。只有明确的 machine-readable `param=previous_response_id` state-not-found 才尝试下一个独立状态域；所有候选都明确不认识时返回 `409 response_affinity_unresolved`。既有 continuation recovery 仍只修改自己的内部续写副本，两套行为互不混用。
+Responses affinity 仅保存在当前进程内存，不写 config、state、analytics 或其它文件。同一 provider 下省略 `state_scope_id` 的账号默认各自使用 account ID，只有显式写成相同 scope 才共享状态域。有效 hit 优先于当前全局规则，继续固定原 provider/account/route/routed model，并记录 `provider_rule_tier=affinity`、rule ID/mode 为 `null`；即使等待容量或健康恢复，也始终精确 pin 原 binding。miss/stale discovery 才使用当前 snapshot 的规则和 tier；同一 runtime 的 discovery waiter 每次 wake 都重算当前 preferred/fallback tier 和 concrete account，同时保留已经明确拒绝的状态域。discovery 顺序是“当前可 dispatch preferred scopes -> 当前可 dispatch fallback scopes -> 暂不可 dispatch 的静态 remainder”；暂不可用的 preferred remainder 不会阻断当前可用 fallback，但仍可 dispatch 的 preferred 绝不会排到 fallback 后面。
 
-管理配置更新使用完整 public provider-pool snapshot、`expected_revision` 和每个账号一条 `credential_ops: keep|replace|clear`。成功时先原子写盘再发布新 runtime snapshot；降低 cap、禁用/删除 provider 或替换 credential 不会抢占在途 fetch/SSE，旧 runtime identity 会 draining 到引用归零。
+Affinity 请求任务使用仅存在于 gateway/runtime 内存中的显式 provenance：`binding_hit|discovery_constraint|null`，不会从 `provider_rule_tier` 反推，也不会进入 public telemetry、配置、日志、analytics、状态文件或 Affinity binding。discovery 的枚举模拟和 concrete constraint lease 都使用真实 SWRR 状态的副本，不改写运行时 `weightedActiveIds/weightedCredits`；普通 weighted dispatch、恢复权重和有效 binding hit 继续遵守原公平合同。每个候选都原样收到客户端 `previous_response_id`，网关不会删除、置空或改写它；既有 continuation recovery 仍只删除自己的内部续写副本中的该字段，两套行为互不混用。只有明确的 machine-readable `param=previous_response_id` state-not-found 才尝试下一个独立状态域；所有候选都明确不认识时返回 `409 response_affinity_unresolved`。
+
+Affinity discovery 每次调用建立 Provider/scope 局部索引并增量维护 account/provider selector。合法上限 `128` 个 Provider × 每个 `256` 个 Account 的 `32,768` 个候选不再经过旧的 `O(P*N^2)` 重复全表扫描。真实 reservation loop 也只预建一次 Provider-local 静态索引；为了在同步 health wake/reentry 后重新判断动态 eligibility，每轮仍重新执行 health/cap/tier 选择，因此连续 `K` 次 reservation rejection 的最坏边界有意保留为 `O(NK)`。
+
+每个真实 attempt 都公开 `provider_rule_id`、`provider_rule_mode` 和非空 `provider_rule_tier`。tier 只允许 `exclusive`、`preferred`、`fallback`、`default`、`affinity`；`default` / `affinity` 的 rule ID/mode 必须为 `null`。这些字段出现在 request-link 详情的 `attempts[]` 与 status 的 `reasoning_behavior.recent_samples[]`，不会进入候选、健康、runtime 或 Affinity binding identity。
+
+管理配置更新使用完整 public provider-pool snapshot、`expected_revision` 和每个账号一条 `credential_ops: keep|replace|clear`。`provider_rules` 是可公开的非 secret 配置；成功时先原子写盘再发布新 runtime snapshot。规则增删、切换开关、降低 cap、禁用/删除 provider 或替换 credential 只影响未来 dispatch、被唤醒 waiter/retry 和新 discovery，不抢占在途 lease/fetch/SSE；旧 runtime identity 会 draining 到引用归零。
 
 ## 如何调整拦截条件
 
@@ -482,9 +491,11 @@ macOS / Linux: ~/.codex-retry-gateway/config/config.json
   - 当前 schema 为 `2`；revision 从 `1` 开始，只由成功的管理配置写入递增
   - provider-pool 更新必须携带最新 `expected_revision`，冲突返回 `409 config_revision_conflict`
 - `provider_pool`
-  - 完整示例见 `config.example.json`；它是磁盘 raw config 示例，不是管理 API 的 public projection。默认关闭；启用前必须把 `REPLACE_WITH_PROVIDER_API_KEY` 替换为真实供应商密钥，开启时只允许 loopback，并要求至少一个 enabled provider 与一个已配置 credential 的 enabled account
+  - 完整示例见 `config.example.json`；它是磁盘 raw config 示例，不是管理 API 的 public projection。默认关闭；启用前必须替换全部 `REPLACE_WITH_*_PROVIDER_API_KEY` 占位符，开启时只允许 loopback，并要求至少一个 enabled provider 与一个已配置 credential 的 enabled account
   - `max_queued_requests` 默认 `100`、范围 `1..100`；`upstream_fetch_concurrency` 控制真实 fetch 全局 hard cap
   - `selection.mode` 支持 `priority_overflow` / `weighted_share`；provider/account 的 `max_concurrency` 分别限制各自真实 fetch
+  - `model_routing.enabled` 同时控制全局 Provider 选择和 Provider 内模型改写；`provider_rules` 每项仅含唯一 `id`、唯一且大小写敏感 exact 的 `requested_model`、`exclusive|fallback` mode，以及非空、去重、引用当前完整 snapshot 中既有 Provider 的 `provider_ids`
+  - `provider_ids` 可引用 disabled Provider，但 disabled Provider 不会成为运行时候选；数组顺序不表示 priority/weight。稀疏旧配置缺少 `provider_rules` 时只在内存/public snapshot 规范化为 `[]`，启动不会为此自动写盘或提升 schema version
   - `model_routing.enabled`、`cooldown.enabled`、`circuit_breaker.enabled` 和 `stateful_affinity.enabled` 均可热开关；affinity 数据始终仅在内存
 - `non_stream_status_code`
   - 默认 `502`

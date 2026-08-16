@@ -52,6 +52,10 @@ const sseContinuationFinalId = "resp-affinity-sse-continuation-final";
 const nonStreamFailedId = "resp-affinity-non-stream-failed";
 const nonStreamIncompleteBypassId = "resp-affinity-non-stream-incomplete-bypass";
 const hotReloadHolderStreamId = "resp-affinity-hot-reload-holder-stream";
+const fallbackPreferredMultiScopeOldId = "resp-AFFINITY-preferred-old/%2F+==";
+const fallbackPreferredMultiScopeNewId = "resp-affinity-preferred-from-a2";
+const sameRuntimeFallbackWaiterOldId = "resp-\u9752\u4e91-fallback-waiter-old/%2F+==";
+const sameRuntimeSharedScopeWaiterOldId = "resp-\u9752\u4e91-shared-scope-waiter-old/%2F+==";
 const sseInspectionLimitBytes = 1024 * 1024;
 
 async function listenDynamic(server) {
@@ -178,6 +182,8 @@ function successResponse(alias, record) {
       ? staleInflightRootId
     : scenario === "discover-success" && alias === "provider-b"
       ? discoveredNewId
+    : scenario === "fallback-preferred-multi-scope"
+      ? fallbackPreferredMultiScopeNewId
       : `resp-${alias}-${scenario}-${record.providerRequestIndex}`;
   const model = record.payload?.model || "unknown";
 
@@ -395,6 +401,21 @@ function resolveUpstreamResponse(alias, record) {
       holdUntilReleased: true,
     };
   }
+  const sameRuntimeHolderAlias = {
+    "same-runtime-fallback-holder-a": "provider-a",
+    "same-runtime-fallback-holder-b": "provider-b",
+    "same-runtime-shared-holder-a1": "provider-a",
+    "same-runtime-shared-holder-a2": "provider-a",
+  }[scenario];
+  if (sameRuntimeHolderAlias === alias) {
+    return {
+      ...streamingResponse([
+        sseBlock(completedSsePayload(`resp-${scenario}`, model)),
+        "data: [DONE]\n\n",
+      ]),
+      holdUntilReleased: true,
+    };
+  }
   if (scenario === "sse-continuation-affinity") {
     const isContinuationAttempt =
       Array.isArray(record.payload?.input) &&
@@ -416,6 +437,15 @@ function resolveUpstreamResponse(alias, record) {
     return streamingResponse([
       sseBlock(completedSsePayload(sseContinuationFinalId, model)),
       "data: [DONE]\n\n",
+    ]);
+  }
+  if (scenario === "sse-continuation-affinity-hit-guard-retry") {
+    return streamingResponse([
+      sseBlock(
+        completedSsePayload("resp-affinity-hit-guard-retry-blocked", model, {
+          reasoningTokens: 516,
+        }),
+      ),
     ]);
   }
   if (scenario === "sse-discover-success") {
@@ -450,6 +480,13 @@ function resolveUpstreamResponse(alias, record) {
     ]);
   }
   if (scenario === "discover-success" && alias === "provider-a") {
+    return stateNotFoundResponse();
+  }
+  if (
+    scenario === "fallback-preferred-multi-scope" &&
+    alias === "provider-a" &&
+    record.authorization === `Bearer ${providerASecret1}`
+  ) {
     return stateNotFoundResponse();
   }
   if (scenario === "dispatch-waiting-hot-credential-discovery" && alias === "provider-a") {
@@ -619,7 +656,7 @@ function createProviderPool(aPort, bPort, cPort) {
       max_provider_switches_per_round: 2,
       max_provider_switches_per_request: 8,
     },
-    model_routing: { enabled: true },
+    model_routing: { enabled: true, provider_rules: [] },
     cooldown: { enabled: false },
     circuit_breaker: { enabled: false },
     stateful_affinity: {
@@ -705,16 +742,18 @@ async function updateProviderPool(origin, mutate) {
   return updated.payload.config.provider_pool;
 }
 
-async function replaceAccountCredential(origin, providerId, accountId, value) {
+async function replaceAccountCredential(origin, providerId, accountId, value, mutatePool = null) {
   const status = await request(`${origin}${statusPath}`);
   assert.equal(status.response.status, 200, `读取配置状态失败: ${status.text}`);
   const providerPool = structuredClone(status.payload.config.provider_pool);
+  if (typeof mutatePool === "function") mutatePool(providerPool);
+  const replacementAccountIds = new Set(Array.isArray(accountId) ? accountId : [accountId]);
   const credentialOps = providerPool.providers.flatMap((provider) =>
     provider.accounts.map((account) => ({
       provider_id: provider.id,
       account_id: account.id,
-      op: provider.id === providerId && account.id === accountId ? "replace" : "keep",
-      ...(provider.id === providerId && account.id === accountId ? { value } : {}),
+      op: provider.id === providerId && replacementAccountIds.has(account.id) ? "replace" : "keep",
+      ...(provider.id === providerId && replacementAccountIds.has(account.id) ? { value } : {}),
     })),
   );
   const updated = await request(`${origin}${configPathname}`, {
@@ -839,6 +878,34 @@ async function waitForCondition(predicate, message) {
   throw new Error(message);
 }
 
+async function waitForHeldStreamRecord(upstream, scenario, message) {
+  let record = null;
+  await waitForCondition(() => {
+    record = recordsFor(upstream, scenario)[0] || null;
+    return typeof record?.releaseStream === "function";
+  }, message);
+  return record;
+}
+
+async function waitForPromise(promise, timeoutMs, message) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function trackPromise(promise) {
+  promise.catch(() => {});
+  return promise;
+}
+
 async function waitForProviderPoolDispatchWaiting(origin) {
   let latestRuntime = null;
   await waitForCondition(async () => {
@@ -897,6 +964,506 @@ function assertAggregateSafe(snapshot, responseIds) {
     providerCSecret,
   ]) {
     assert.equal(text.includes(secret), false, "affinity status 不得泄露 credential");
+  }
+}
+
+async function runSameRuntimeAffinityDiscoveryWaiterCases() {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "codex-affinity-same-runtime-waiter-"));
+  const configPath = path.join(tempRoot, "config.json");
+  const logPath = path.join(tempRoot, "gateway.log");
+  const attemptLog = [];
+  const protocolViolations = [];
+  const providerA = createUpstream(
+    "provider-a",
+    new Set([`Bearer ${providerASecret1}`, `Bearer ${providerASecret2}`]),
+    attemptLog,
+    protocolViolations,
+  );
+  const providerB = createUpstream(
+    "provider-b",
+    new Set([`Bearer ${providerBSecret}`]),
+    attemptLog,
+    protocolViolations,
+  );
+  let child = null;
+  let fallbackHolderARecord = null;
+  let fallbackHolderBRecord = null;
+  let sharedHolderA1Record = null;
+  let sharedHolderA2Record = null;
+  let fallbackHolderAPromise = null;
+  let fallbackHolderBPromise = null;
+  let fallbackDiscoveryPromise = null;
+  let sharedHolderA1Promise = null;
+  let sharedHolderA2Promise = null;
+  let sharedDiscoveryPromise = null;
+
+  try {
+    const aPort = await listenDynamic(providerA.server);
+    const bPort = await listenDynamic(providerB.server);
+    for (const port of [aPort, bPort]) {
+      assert.notEqual(port, 4610, "测试不得访问或占用真实 gateway 端口 4610");
+    }
+
+    const providerPool = createProviderPool(aPort, bPort, bPort);
+    providerPool.providers = providerPool.providers.slice(0, 2);
+    providerPool.upstream_fetch_concurrency.limit = 2;
+    const preferredProvider = providerById(providerPool, "provider-a");
+    preferredProvider.priority = 20;
+    preferredProvider.max_concurrency = 1;
+    for (const account of preferredProvider.accounts) account.max_concurrency = 1;
+    const fallbackProvider = providerById(providerPool, "provider-b");
+    fallbackProvider.priority = 1;
+    fallbackProvider.max_concurrency = 1;
+    fallbackProvider.accounts[0].max_concurrency = 1;
+    providerPool.model_routing.provider_rules = [{
+      id: "same-runtime-fallback-a",
+      requested_model: "gpt-5.6-sol",
+      mode: "fallback",
+      provider_ids: ["provider-a"],
+    }];
+
+    let gatewayPort = null;
+    let origin = null;
+    for (let startupAttempt = 1; startupAttempt <= 5; startupAttempt += 1) {
+      gatewayPort = await freePort();
+      assert.notEqual(gatewayPort, 4610, "测试不得访问或占用真实 gateway 端口 4610");
+      origin = `http://127.0.0.1:${gatewayPort}`;
+      await writeFile(configPath, `${JSON.stringify({
+        listen_host: "127.0.0.1",
+        listen_port: gatewayPort,
+        upstream_base_url: `http://127.0.0.1:${aPort}/v1`,
+        intercept_rule_mode: "none",
+        guard_retry_attempts: 0,
+        capacity_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        http_429_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        upstream_unavailable_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        http_4xx_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        http_5xx_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        error_message_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        provider_pool: providerPool,
+      }, null, 2)}\n`, "utf8");
+
+      child = startGateway(configPath, logPath);
+      try {
+        await waitForHealth(origin, child);
+        break;
+      } catch (error) {
+        const retryable = isRetryableDynamicListenFailure(child);
+        await stopChild(child).catch(() => {});
+        child = null;
+        if (!retryable || startupAttempt === 5) throw error;
+      }
+    }
+    assert.ok(child && origin && gatewayPort, "同 runtime waiter 隔离 gateway 未能启动");
+
+    const initialStatus = await request(`${origin}${statusPath}`);
+    assert.equal(initialStatus.response.status, 200, initialStatus.text);
+    assert.equal(
+      path.resolve(initialStatus.payload?.paths?.config_path || ""),
+      path.resolve(configPath),
+      "隔离 E2E 必须读取临时 raw config",
+    );
+    assert.equal(
+      path.resolve(initialStatus.payload?.paths?.state_root || ""),
+      path.resolve(tempRoot),
+      "隔离 E2E 必须把 state 留在临时目录",
+    );
+
+    const startHeldRequest = (scenario) => request(`${origin}/responses`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${clientSecret}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(requestBody(scenario, undefined, { stream: true })),
+    });
+
+    fallbackHolderAPromise = trackPromise(startHeldRequest("same-runtime-fallback-holder-a"));
+    fallbackHolderARecord = await waitForHeldStreamRecord(
+      providerA,
+      "same-runtime-fallback-holder-a",
+      "等待 preferred A composite lease holder 超时",
+    );
+    fallbackHolderBPromise = trackPromise(startHeldRequest("same-runtime-fallback-holder-b"));
+    fallbackHolderBRecord = await waitForHeldStreamRecord(
+      providerB,
+      "same-runtime-fallback-holder-b",
+      "等待 fallback B composite lease holder 超时",
+    );
+
+    const saturatedStatus = await request(`${origin}${statusPath}`);
+    assert.equal(saturatedStatus.response.status, 200, saturatedStatus.text);
+    const saturatedRuntime = saturatedStatus.payload?.provider_pool_runtime;
+    assert.equal(saturatedRuntime?.global?.inflight, 2, "A/B holder 必须真实占满 global composite cap");
+    assert.equal(
+      saturatedRuntime?.providers?.find((provider) => provider.providerId === "provider-a")?.inflight,
+      1,
+      "preferred A 必须真实占满 provider cap",
+    );
+    assert.equal(
+      saturatedRuntime?.providers?.find((provider) => provider.providerId === "provider-b")?.inflight,
+      1,
+      "fallback B 必须真实占满 provider cap",
+    );
+    const fallbackRuntimeRevision = saturatedRuntime?.configRevision;
+
+    fallbackDiscoveryPromise = trackPromise(postJson(
+      origin,
+      "/responses",
+      requestBody("same-runtime-fallback-waiter", sameRuntimeFallbackWaiterOldId),
+      { authorization: `Bearer ${clientSecret}` },
+    ));
+    await waitForProviderPoolDispatchWaiting(origin);
+    assert.equal(
+      attemptsFor(attemptLog, "same-runtime-fallback-waiter").length,
+      0,
+      "容量等待不能制造上游 attempt",
+    );
+
+    fallbackHolderARecord.releaseStream();
+    const fallbackDiscovery = await waitForPromise(
+      fallbackDiscoveryPromise,
+      3_000,
+      "只恢复 preferred A 后, discovery waiter 仍被首次冻结的 fallback B constraint 卡住",
+    );
+    const fallbackHolderA = await fallbackHolderAPromise;
+    assert.equal(fallbackHolderA.response.status, 200, fallbackHolderA.text);
+    assert.equal(fallbackDiscovery.response.status, 200, fallbackDiscovery.text);
+    const fallbackWaiterAttempts = attemptsFor(attemptLog, "same-runtime-fallback-waiter");
+    assert.deepEqual(
+      fallbackWaiterAttempts.map((record) => record.alias),
+      ["provider-a"],
+      "同 runtime 唤醒必须从 B 动态重选已恢复的 preferred A",
+    );
+    assert.equal(
+      recordsFor(providerB, "same-runtime-fallback-waiter").length,
+      0,
+      "fallback B 必须保持零新 attempt",
+    );
+    const fallbackPreviousIdBytes = Buffer.from(sameRuntimeFallbackWaiterOldId, "utf8");
+    assert.deepEqual(
+      Buffer.from(fallbackWaiterAttempts[0]?.payload?.previous_response_id || "", "utf8"),
+      fallbackPreviousIdBytes,
+      "动态重选 A 不得改变 previous_response_id 的 UTF-8 字节",
+    );
+
+    const fallbackDetail = await readLatestRequestLinkDetail(origin);
+    assert.equal(fallbackDetail?.attempts?.length, 1, "容量等待后只能形成一个真实 A attempt");
+    assert.equal(fallbackDetail.attempts[0].provider_id, "provider-a");
+    assert.equal(fallbackDetail.attempts[0].provider_rule_id, "same-runtime-fallback-a");
+    assert.equal(fallbackDetail.attempts[0].provider_rule_mode, "fallback");
+    assert.equal(fallbackDetail.attempts[0].provider_rule_tier, "preferred");
+    const fallbackStatus = await request(`${origin}${statusPath}`);
+    assert.equal(fallbackStatus.response.status, 200, fallbackStatus.text);
+    assert.equal(
+      fallbackStatus.payload?.provider_pool_runtime?.configRevision,
+      fallbackRuntimeRevision,
+      "waiter 入队到唤醒期间不得替换 provider pool runtime",
+    );
+    const fallbackSample = (fallbackStatus.payload?.reasoning_behavior?.recent_samples || [])
+      .find((sample) => sample.gateway_request_id === fallbackDetail.gateway_request_id);
+    assert.equal(fallbackSample?.provider_id, "provider-a");
+    assert.equal(fallbackSample?.provider_rule_id, "same-runtime-fallback-a");
+    assert.equal(fallbackSample?.provider_rule_tier, "preferred");
+    assert.equal(
+      fallbackStatus.payload?.provider_pool_runtime?.providers
+        ?.find((provider) => provider.providerId === "provider-b")?.inflight,
+      1,
+      "B holder 未释放时必须仍只占原有一个 lease, 不能新增 B lease",
+    );
+
+    fallbackHolderBRecord.releaseStream();
+    const fallbackHolderB = await fallbackHolderBPromise;
+    assert.equal(fallbackHolderB.response.status, 200, fallbackHolderB.text);
+
+    await updateProviderPool(origin, (pool) => {
+      pool.upstream_fetch_concurrency.limit = 2;
+      const provider = providerById(pool, "provider-a");
+      provider.priority = 1;
+      provider.max_concurrency = 2;
+      for (const account of provider.accounts) {
+        account.max_concurrency = 1;
+        account.state_scope_id = "same-runtime-shared-scope";
+      }
+      providerById(pool, "provider-b").enabled = false;
+      pool.model_routing.provider_rules = [{
+        id: "same-runtime-exclusive-a",
+        requested_model: "gpt-5.6-sol",
+        mode: "exclusive",
+        provider_ids: ["provider-a"],
+      }];
+    });
+
+    sharedHolderA1Promise = trackPromise(startHeldRequest("same-runtime-shared-holder-a1"));
+    sharedHolderA1Record = await waitForHeldStreamRecord(
+      providerA,
+      "same-runtime-shared-holder-a1",
+      "等待共享状态域 A1 holder 超时",
+    );
+    assert.equal(sharedHolderA1Record.authorization, `Bearer ${providerASecret1}`);
+    sharedHolderA2Promise = trackPromise(startHeldRequest("same-runtime-shared-holder-a2"));
+    sharedHolderA2Record = await waitForHeldStreamRecord(
+      providerA,
+      "same-runtime-shared-holder-a2",
+      "等待共享状态域 A2 holder 超时",
+    );
+    assert.equal(sharedHolderA2Record.authorization, `Bearer ${providerASecret2}`);
+
+    const sharedSaturatedStatus = await request(`${origin}${statusPath}`);
+    assert.equal(sharedSaturatedStatus.response.status, 200, sharedSaturatedStatus.text);
+    const sharedRuntime = sharedSaturatedStatus.payload?.provider_pool_runtime;
+    assert.equal(sharedRuntime?.global?.inflight, 2, "A1/A2 必须真实占满 composite cap");
+    const sharedProviderSnapshot = sharedRuntime?.providers
+      ?.find((provider) => provider.providerId === "provider-a");
+    assert.deepEqual(
+      sharedProviderSnapshot?.accounts?.map((account) => [account.accountId, account.inflight]),
+      [["account-a-primary", 1], ["account-a-secondary", 1]],
+      "A1/A2 必须分别持有一个真实 account lease",
+    );
+    const sharedRuntimeRevision = sharedRuntime?.configRevision;
+
+    sharedDiscoveryPromise = trackPromise(postJson(
+      origin,
+      "/responses",
+      requestBody("same-runtime-shared-scope-waiter", sameRuntimeSharedScopeWaiterOldId),
+      { authorization: `Bearer ${clientSecret}` },
+    ));
+    await waitForProviderPoolDispatchWaiting(origin);
+    assert.equal(
+      attemptsFor(attemptLog, "same-runtime-shared-scope-waiter").length,
+      0,
+      "共享状态域容量等待不能制造上游探测",
+    );
+
+    sharedHolderA2Record.releaseStream();
+    const sharedDiscovery = await waitForPromise(
+      sharedDiscoveryPromise,
+      3_000,
+      "只恢复共享 state scope 的 A2 后, waiter 仍被 A1 accountRuntimeIdentity 卡住",
+    );
+    const sharedHolderA2 = await sharedHolderA2Promise;
+    assert.equal(sharedHolderA2.response.status, 200, sharedHolderA2.text);
+    assert.equal(sharedDiscovery.response.status, 200, sharedDiscovery.text);
+    const sharedWaiterAttempts = attemptsFor(attemptLog, "same-runtime-shared-scope-waiter");
+    assert.equal(sharedWaiterAttempts.length, 1, "同一 state scope 只能发一次真实上游探测");
+    assert.equal(sharedWaiterAttempts[0].alias, "provider-a");
+    assert.equal(
+      sharedWaiterAttempts[0].authorization,
+      `Bearer ${providerASecret2}`,
+      "A1 仍占满时必须在同一 state scope 动态改用已恢复的 A2",
+    );
+    assert.deepEqual(
+      Buffer.from(sharedWaiterAttempts[0].payload?.previous_response_id || "", "utf8"),
+      Buffer.from(sameRuntimeSharedScopeWaiterOldId, "utf8"),
+      "A1 -> A2 动态重选不得改变 previous_response_id 的 UTF-8 字节",
+    );
+    assert.equal(recordsFor(providerB, "same-runtime-shared-scope-waiter").length, 0);
+
+    const sharedDetail = await readLatestRequestLinkDetail(origin);
+    assert.equal(sharedDetail?.attempts?.length, 1, "共享 scope discovery 只应记录一个 attempt");
+    assert.equal(sharedDetail.attempts[0].provider_id, "provider-a");
+    assert.equal(sharedDetail.attempts[0].account_id, "account-a-secondary");
+    assert.equal(sharedDetail.attempts[0].provider_rule_id, "same-runtime-exclusive-a");
+    assert.equal(sharedDetail.attempts[0].provider_rule_tier, "exclusive");
+    const sharedStatus = await request(`${origin}${statusPath}`);
+    assert.equal(sharedStatus.response.status, 200, sharedStatus.text);
+    assert.equal(
+      sharedStatus.payload?.provider_pool_runtime?.configRevision,
+      sharedRuntimeRevision,
+      "A1/A2 waiter 入队到唤醒期间不得替换 runtime",
+    );
+    const sharedSample = (sharedStatus.payload?.reasoning_behavior?.recent_samples || [])
+      .find((sample) => sample.gateway_request_id === sharedDetail.gateway_request_id);
+    assert.equal(sharedSample?.provider_id, "provider-a");
+    assert.equal(sharedSample?.account_id, "account-a-secondary");
+    assert.equal(sharedSample?.provider_rule_tier, "exclusive");
+
+    sharedHolderA1Record.releaseStream();
+    const sharedHolderA1 = await sharedHolderA1Promise;
+    assert.equal(sharedHolderA1.response.status, 200, sharedHolderA1.text);
+    assert.deepEqual(protocolViolations, [], protocolViolations.join("\n"));
+
+    console.log(`PASS same-runtime affinity waiter reselection on isolated port ${gatewayPort}`);
+  } finally {
+    fallbackHolderARecord?.releaseStream?.();
+    fallbackHolderBRecord?.releaseStream?.();
+    sharedHolderA1Record?.releaseStream?.();
+    sharedHolderA2Record?.releaseStream?.();
+    await stopChild(child).catch(() => {});
+    await Promise.allSettled([
+      fallbackHolderAPromise,
+      fallbackHolderBPromise,
+      fallbackDiscoveryPromise,
+      sharedHolderA1Promise,
+      sharedHolderA2Promise,
+      sharedDiscoveryPromise,
+    ].filter(Boolean));
+    await closeServer(providerA.server).catch(() => {});
+    await closeServer(providerB.server).catch(() => {});
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+}
+
+async function runFallbackPreferredMultiScopeDiscoveryCase() {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "codex-affinity-tier-order-"));
+  const configPath = path.join(tempRoot, "config.json");
+  const logPath = path.join(tempRoot, "gateway.log");
+  const attemptLog = [];
+  const protocolViolations = [];
+  const providerA = createUpstream(
+    "provider-a",
+    new Set([`Bearer ${providerASecret1}`, `Bearer ${providerASecret2}`]),
+    attemptLog,
+    protocolViolations,
+  );
+  const providerB = createUpstream(
+    "provider-b",
+    new Set([`Bearer ${providerBSecret}`]),
+    attemptLog,
+    protocolViolations,
+  );
+  let child = null;
+
+  try {
+    const aPort = await listenDynamic(providerA.server);
+    const bPort = await listenDynamic(providerB.server);
+    for (const port of [aPort, bPort]) {
+      assert.notEqual(port, 4610, "测试不得访问或占用真实 gateway 端口 4610");
+    }
+
+    const providerPool = createProviderPool(aPort, bPort, bPort);
+    providerPool.providers = providerPool.providers.slice(0, 2);
+    const preferredProvider = providerById(providerPool, "provider-a");
+    preferredProvider.priority = 20;
+    preferredProvider.accounts[0].state_scope_id = "preferred-scope-a1";
+    preferredProvider.accounts[1].state_scope_id = "preferred-scope-a2";
+    providerById(providerPool, "provider-b").priority = 1;
+    providerPool.model_routing.provider_rules = [{
+      id: "fallback-preferred-multi-scope",
+      requested_model: "gpt-5.6-sol",
+      mode: "fallback",
+      provider_ids: ["provider-a"],
+    }];
+
+    let gatewayPort = null;
+    let origin = null;
+    for (let startupAttempt = 1; startupAttempt <= 5; startupAttempt += 1) {
+      gatewayPort = await freePort();
+      assert.notEqual(gatewayPort, 4610, "测试不得访问或占用真实 gateway 端口 4610");
+      origin = `http://127.0.0.1:${gatewayPort}`;
+      await writeFile(configPath, `${JSON.stringify({
+        listen_host: "127.0.0.1",
+        listen_port: gatewayPort,
+        upstream_base_url: `http://127.0.0.1:${aPort}/v1`,
+        intercept_rule_mode: "none",
+        guard_retry_attempts: 0,
+        capacity_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        http_429_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        upstream_unavailable_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        http_4xx_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        http_5xx_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        error_message_retry: { enabled: false, max_retries: 0, interval_ms: 0 },
+        provider_pool: providerPool,
+      }, null, 2)}\n`, "utf8");
+
+      child = startGateway(configPath, logPath);
+      try {
+        await waitForHealth(origin, child);
+        break;
+      } catch (error) {
+        const retryable = isRetryableDynamicListenFailure(child);
+        await stopChild(child).catch(() => {});
+        child = null;
+        if (!retryable || startupAttempt === 5) throw error;
+      }
+    }
+    assert.ok(child && origin && gatewayPort, "多状态域隔离 gateway 未能在动态端口启动");
+
+    const discovery = await postJson(
+      origin,
+      "/responses",
+      requestBody("fallback-preferred-multi-scope", fallbackPreferredMultiScopeOldId),
+      { authorization: `Bearer ${clientSecret}` },
+    );
+    assert.equal(discovery.response.status, 200, discovery.text);
+    assert.equal(discovery.payload?.id, fallbackPreferredMultiScopeNewId);
+    const preferredAttempts = recordsFor(providerA, "fallback-preferred-multi-scope");
+    assert.equal(preferredAttempts.length, 2, "A1 state-not-found 后必须继续尝试 preferred A2");
+    assert.deepEqual(
+      preferredAttempts.map((record) => record.authorization),
+      [`Bearer ${providerASecret1}`, `Bearer ${providerASecret2}`],
+      "preferred discovery 必须按 A1 -> A2 顺序尝试两个 state scopes",
+    );
+    assert.equal(
+      recordsFor(providerB, "fallback-preferred-multi-scope").length,
+      0,
+      "仍有可调度 preferred A2 时 fallback B 必须保持零请求",
+    );
+    const expectedPreviousIdBytes = Buffer.from(fallbackPreferredMultiScopeOldId, "utf8");
+    for (const record of preferredAttempts) {
+      assert.deepEqual(
+        Buffer.from(record.payload?.previous_response_id || "", "utf8"),
+        expectedPreviousIdBytes,
+        "A1/A2 必须逐字节保留客户端 previous_response_id",
+      );
+    }
+
+    const discoveryDetail = await readLatestRequestLinkDetail(origin);
+    assert.equal(discoveryDetail?.attempts?.length, 2, "多状态域 discovery 必须形成两个真实 attempts");
+    assert.deepEqual(
+      discoveryDetail.attempts.map((attempt) => [
+        attempt.provider_rule_id,
+        attempt.provider_rule_mode,
+        attempt.provider_rule_tier,
+      ]),
+      [
+        ["fallback-preferred-multi-scope", "fallback", "preferred"],
+        ["fallback-preferred-multi-scope", "fallback", "preferred"],
+      ],
+      "A1/A2 request-link telemetry 必须都记录 preferred tier",
+    );
+    const status = await request(`${origin}${statusPath}`);
+    assert.equal(status.response.status, 200, status.text);
+    const preferredSamples = (status.payload?.reasoning_behavior?.recent_samples || [])
+      .filter((sample) => sample.provider_rule_id === "fallback-preferred-multi-scope");
+    assert.equal(preferredSamples.length, 2, "status 必须保留 A1/A2 两个规则 attempt 样本");
+    assert.equal(
+      preferredSamples.every((sample) =>
+        sample.provider_id === "provider-a" && sample.provider_rule_tier === "preferred"),
+      true,
+      "status telemetry 必须与两个 preferred A attempts 一致",
+    );
+
+    const hit = await postJson(
+      origin,
+      "/responses",
+      requestBody("fallback-preferred-multi-scope-hit", fallbackPreferredMultiScopeOldId),
+    );
+    assert.equal(hit.response.status, 200, hit.text);
+    const hitAttempts = recordsFor(providerA, "fallback-preferred-multi-scope-hit");
+    assert.equal(hitAttempts.length, 1, "discovery success 后旧 ID 必须形成一个 affinity hit");
+    assert.equal(
+      hitAttempts[0].authorization,
+      `Bearer ${providerASecret2}`,
+      "discovery binding 必须指向成功的 A2 account",
+    );
+    assert.deepEqual(
+      Buffer.from(hitAttempts[0].payload?.previous_response_id || "", "utf8"),
+      expectedPreviousIdBytes,
+      "binding hit 也必须逐字节保留 previous_response_id",
+    );
+    assert.equal(recordsFor(providerB, "fallback-preferred-multi-scope-hit").length, 0);
+    const hitDetail = await readLatestRequestLinkDetail(origin);
+    assert.equal(hitDetail?.attempts?.length, 1);
+    assert.equal(hitDetail.attempts[0].provider_rule_tier, "affinity");
+    assert.deepEqual(protocolViolations, [], protocolViolations.join("\n"));
+
+    console.log(`PASS fallback preferred multi-scope affinity on isolated port ${gatewayPort}`);
+  } finally {
+    await stopChild(child).catch(() => {});
+    await closeServer(providerA.server).catch(() => {});
+    await closeServer(providerB.server).catch(() => {});
+    await rm(tempRoot, { recursive: true, force: true });
   }
 }
 
@@ -1006,10 +1573,16 @@ async function run() {
     assert.equal(recordsFor(providerA, "bind-atomic-conflict-new").length, 1);
 
     await updateProviderPool(origin, (pool) => {
-      providerById(pool, "provider-a").priority = 20;
-      providerById(pool, "provider-b").priority = 1;
+      providerById(pool, "provider-a").priority = 1;
+      providerById(pool, "provider-b").priority = 20;
       providerById(pool, "provider-c").priority = 10;
       providerById(pool, "provider-a").model_routing.routes[0].routed_model = hotRoutedModelA;
+      pool.model_routing.provider_rules = [{
+        id: "affinity-prefer-b",
+        requested_model: "gpt-5.6-sol",
+        mode: "fallback",
+        provider_ids: ["provider-b"],
+      }];
     });
 
     const hit = await postJson(origin, "/responses", requestBody("hit-root-after-hot-route", rootResponseId));
@@ -1021,6 +1594,11 @@ async function run() {
     assert.equal(hitRecord.authorization, boundAuthorization, "affinity hit 必须固定原 account credential");
     assert.equal(hitRecord.payload.model, initialRoutedModelA, "affinity hit 必须固定 binding 中的 routed model");
     assert.equal(hitRecord.payload.previous_response_id, rootResponseId, "affinity hit 必须原样保留 previous_response_id");
+    const hitDetail = await readLatestRequestLinkDetail(origin);
+    assert.equal(hitDetail?.attempts?.length, 1, "affinity hit 只应产生一个 physical attempt");
+    assert.equal(hitDetail.attempts[0].provider_rule_id, null, "有效 affinity hit 的 rule id 必须为 null");
+    assert.equal(hitDetail.attempts[0].provider_rule_mode, null, "有效 affinity hit 的 rule mode 必须为 null");
+    assert.equal(hitDetail.attempts[0].provider_rule_tier, "affinity", "有效 binding hit 必须记录 affinity tier");
 
     const beforeAtomicConflict = await readAffinitySnapshot(origin);
     const atomicConflictDiscovery = await postJson(
@@ -1031,6 +1609,11 @@ async function run() {
     assert.equal(atomicConflictDiscovery.response.status, 200, atomicConflictDiscovery.text);
     assert.equal(atomicConflictDiscovery.payload?.id, atomicConflictNewId);
     assert.equal(recordsFor(providerB, "atomic-conflict-discovery").length, 1);
+    const atomicConflictDetail = await readLatestRequestLinkDetail(origin);
+    assert.equal(atomicConflictDetail?.attempts?.length, 1, "preferred B discovery 只应产生一个 attempt");
+    assert.equal(atomicConflictDetail.attempts[0].provider_rule_id, "affinity-prefer-b");
+    assert.equal(atomicConflictDetail.attempts[0].provider_rule_mode, "fallback");
+    assert.equal(atomicConflictDetail.attempts[0].provider_rule_tier, "preferred");
     const afterAtomicConflict = await readAffinitySnapshot(origin);
     assert.equal(
       afterAtomicConflict.snapshot.size,
@@ -1045,6 +1628,7 @@ async function run() {
     await updateProviderPool(origin, (pool) => {
       providerById(pool, "provider-a").priority = 1;
       providerById(pool, "provider-b").priority = 20;
+      pool.model_routing.provider_rules = [];
     });
     const atomicConflictFollowup = await postJson(
       origin,
@@ -1412,6 +1996,41 @@ async function run() {
     assert.equal(recordsFor(providerA, "sse-continuation-final-hit").length, 1);
     assert.equal(recordsFor(providerB, "sse-continuation-final-hit").length, 0);
 
+    const guardedAffinityHit = await postJson(
+      origin,
+      "/responses",
+      requestBody(
+        "sse-continuation-affinity-hit-guard-retry",
+        sseContinuationFinalId,
+        { stream: true },
+      ),
+    );
+    assert.equal(guardedAffinityHit.response.status, 502, guardedAffinityHit.text);
+    const guardedAffinityAttempts = attemptsFor(
+      attemptLog,
+      "sse-continuation-affinity-hit-guard-retry",
+    );
+    assert.deepEqual(
+      guardedAffinityAttempts.map((record) => record.alias),
+      ["provider-a", "provider-a"],
+      "Affinity hit 的普通 guard retry 必须保持同一绑定 Provider",
+    );
+    assert.equal(guardedAffinityAttempts.length, 2);
+    for (const record of guardedAffinityAttempts) {
+      assert.equal(
+        record.payload?.previous_response_id,
+        sseContinuationFinalId,
+        "Affinity hit 的每个真实 attempt 都必须原样携带客户端 previous_response_id",
+      );
+    }
+    assert.equal(
+      guardedAffinityAttempts[1].payload?.input?.some(
+        (item) => item?.role === "assistant" && item?.phase === "commentary",
+      ),
+      false,
+      "Affinity hit 不得复用 continuation recovery 的内部请求副本",
+    );
+
     const discardedContinuationFollowup = await postJson(
       origin,
       "/responses",
@@ -1642,6 +2261,12 @@ async function run() {
       providerById(pool, "provider-a").priority = 1;
       providerById(pool, "provider-b").priority = 2;
       providerById(pool, "provider-c").priority = 3;
+      pool.model_routing.provider_rules = [{
+        id: "hot-wait-exclusive-a",
+        requested_model: "gpt-5.6-sol",
+        mode: "exclusive",
+        provider_ids: ["provider-a"],
+      }];
     });
     const hotReloadHolderBinding = await postJson(
       origin,
@@ -1678,8 +2303,16 @@ async function run() {
     await replaceAccountCredential(
       origin,
       "provider-a",
-      "account-a-primary",
+      ["account-a-primary", "account-a-secondary"],
       providerAWaitingReplacementSecret,
+      (pool) => {
+        pool.model_routing.provider_rules = [{
+          id: "hot-wait-fallback-a",
+          requested_model: "gpt-5.6-sol",
+          mode: "fallback",
+          provider_ids: ["provider-a"],
+        }];
+      },
     );
     heldHotReloadStreamRecord.releaseStream();
     const [hotReloadHolder, hotReloadDiscovery] = await Promise.all([
@@ -1714,8 +2347,24 @@ async function run() {
       "runtime_replaced 后 provider A attempt 必须使用新 credential",
     );
     assert.equal(recordsFor(providerC, "dispatch-waiting-hot-credential-discovery").length, 0);
+    const hotReloadStatus = await request(`${origin}${statusPath}`);
+    const hotRuleSamples = (hotReloadStatus.payload?.reasoning_behavior?.recent_samples || [])
+      .filter((sample) => sample.provider_rule_id === "hot-wait-fallback-a");
+    assert.equal(
+      hotRuleSamples.some((sample) =>
+        sample.provider_id === "provider-a" && sample.provider_rule_tier === "preferred"),
+      true,
+      "runtime replacement 后 discovery 的 A attempt 必须使用新 preferred tier",
+    );
+    assert.equal(
+      hotRuleSamples.some((sample) =>
+        sample.provider_id === "provider-b" && sample.provider_rule_tier === "fallback"),
+      true,
+      "A state-not-found 后 B attempt 必须使用新 fallback tier",
+    );
     await updateProviderPool(origin, (pool) => {
       pool.upstream_fetch_concurrency.limit = 8;
+      pool.model_routing.provider_rules = [];
     });
 
     const beforeChat = await readAffinitySnapshot(origin);
@@ -1808,7 +2457,13 @@ async function run() {
   }
 }
 
-run().catch((error) => {
+async function main() {
+  await runSameRuntimeAffinityDiscoveryWaiterCases();
+  await runFallbackPreferredMultiScopeDiscoveryCase();
+  await run();
+}
+
+main().catch((error) => {
   console.error(error.stack || error);
   process.exitCode = 1;
 });

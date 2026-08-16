@@ -1,5 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
+
 const DEFAULT_GLOBAL_FETCH_LIMIT = 15;
 const SHARED_STATE_MARKER = Symbol("provider-pool-shared-state");
+const SELECTION_REVISION_MARKER = Symbol("provider-pool-selection-revision");
 
 function positiveInteger(value, fallback = 1) {
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
@@ -7,6 +10,25 @@ function positiveInteger(value, fallback = 1) {
 
 function hasConfiguredCredential(account) {
   return typeof account?.credential?.api_key === "string" && account.credential.api_key.length > 0;
+}
+
+function readSelectionRevision(runtime) {
+  return Number.isSafeInteger(runtime?.[SELECTION_REVISION_MARKER])
+    ? runtime[SELECTION_REVISION_MARKER]
+    : 0;
+}
+
+/** simulation 对象没有 marker，只有真实 runtime selection mutation 才递增。 */
+function advanceSelectionRevision(runtime) {
+  if (!Object.prototype.hasOwnProperty.call(runtime || {}, SELECTION_REVISION_MARKER)) {
+    return false;
+  }
+  const current = readSelectionRevision(runtime);
+  if (current >= Number.MAX_SAFE_INTEGER) {
+    throw new RangeError("provider pool selection revision 已耗尽");
+  }
+  runtime[SELECTION_REVISION_MARKER] = current + 1;
+  return true;
 }
 
 /** 创建跨配置 revision 共享的 physical 计数和 runtime identity 注册表。 */
@@ -268,7 +290,12 @@ function buildProviderRuntime(provider, index, sharedState, configRevision) {
  */
 export function createProviderPoolRuntime(
   providerPool,
-  { configRevision = 1, sharedState: sharedStateInput = null, healthHooks = null } = {},
+  {
+    configRevision = 1,
+    sharedState: sharedStateInput = null,
+    healthHooks = null,
+    previousRuntime = null,
+  } = {},
 ) {
   const sharedState = normalizeSharedState(sharedStateInput);
   reconcileRuntimeLifecycleEpochs(sharedState, providerPool);
@@ -296,12 +323,48 @@ export function createProviderPoolRuntime(
     retirementReason: null,
     nextReadySequence: 1,
     nextLeaseId: 1,
+    [SELECTION_REVISION_MARKER]: 0,
   };
+  inheritRuleOnlyReloadFairnessState(runtime, previousRuntime);
   exposeGlobalInflightCounter(runtime, sharedState);
   sharedState.activeRuntime = runtime;
   reconcileCurrentRuntimeIdentities(sharedState);
   cleanupDrainedRuntimeIdentities(sharedState);
   return runtime;
+}
+
+/** 根级规则 metadata 是唯一允许在公平状态继承时变化的 Provider Pool 配置。 */
+function providerPoolConfigWithoutRootModelRouting(providerPool) {
+  if (!providerPool || typeof providerPool !== "object" || Array.isArray(providerPool)) {
+    return providerPool;
+  }
+  const { model_routing: _modelRouting, ...fairnessConfig } = providerPool;
+  return fairnessConfig;
+}
+
+/** 仅 rule-only replacement 继承 SWRR、priority 与账号轮转游标。 */
+function inheritRuleOnlyReloadFairnessState(runtime, previousRuntime) {
+  if (
+    !previousRuntime ||
+    !isDeepStrictEqual(
+      providerPoolConfigWithoutRootModelRouting(runtime.config),
+      providerPoolConfigWithoutRootModelRouting(previousRuntime.config),
+    )
+  ) {
+    return false;
+  }
+  runtime.weightedCredits = new Map(previousRuntime.weightedCredits || []);
+  runtime.weightedActiveIds = new Set(previousRuntime.weightedActiveIds || []);
+  runtime.priorityLastGrantIndexes = new Map(
+    previousRuntime.priorityLastGrantIndexes || [],
+  );
+  for (const provider of runtime.providers) {
+    const previousProvider = previousRuntime.providerById?.get(provider.id);
+    if (Number.isSafeInteger(previousProvider?.accountCursor) && previousProvider.accountCursor >= 0) {
+      provider.accountCursor = previousProvider.accountCursor;
+    }
+  }
+  return true;
 }
 
 /** 发布健康适配器后再清理 tombstone，确保 health config 已切到同一 revision。 */
@@ -321,12 +384,15 @@ export function getProviderRuntime(runtime, providerId) {
 export function setProviderAvailability(runtime, providerId, available, reason = null) {
   const provider = getProviderRuntime(runtime, providerId);
   if (!provider) return false;
-  provider.available = Boolean(available);
+  const nextAvailable = Boolean(available);
+  let selectionChanged = provider.available !== nextAvailable;
+  provider.available = nextAvailable;
   provider.availabilityReason = provider.available ? null : reason || "unavailable";
   if (!provider.available) {
-    runtime.weightedCredits.delete(providerId);
-    runtime.weightedActiveIds.delete(providerId);
+    selectionChanged = runtime.weightedCredits.delete(providerId) || selectionChanged;
+    selectionChanged = runtime.weightedActiveIds.delete(providerId) || selectionChanged;
   }
+  if (selectionChanged) advanceSelectionRevision(runtime);
   drainProviderPoolDispatchWaiters(runtime);
   return true;
 }
@@ -335,8 +401,11 @@ export function setProviderAvailability(runtime, providerId, available, reason =
 export function setAccountAvailability(runtime, providerId, accountId, available, reason = null) {
   const account = getProviderRuntime(runtime, providerId)?.accountById.get(accountId);
   if (!account) return false;
-  account.available = Boolean(available);
+  const nextAvailable = Boolean(available);
+  const selectionChanged = account.available !== nextAvailable;
+  account.available = nextAvailable;
   account.availabilityReason = account.available ? null : reason || "unavailable";
+  if (selectionChanged) advanceSelectionRevision(runtime);
   drainProviderPoolDispatchWaiters(runtime);
   return true;
 }
@@ -375,6 +444,25 @@ export function resolveProviderRoute(providerConfig, requestedModel, modelRoutin
   };
 }
 
+/**
+ * 仅在全局模型路由开启时按大小写敏感的 requested_model 精确解析供应商规则。
+ */
+export function resolveProviderSelectionRule(modelRouting, requestedModel) {
+  if (modelRouting?.enabled !== true || !Array.isArray(modelRouting.provider_rules)) {
+    return null;
+  }
+  const matched = modelRouting.provider_rules.find(
+    (rule) => rule.requested_model === requestedModel,
+  );
+  if (!matched) return null;
+  return {
+    id: matched.id,
+    requestedModel: matched.requested_model,
+    mode: matched.mode,
+    providerIds: new Set(matched.provider_ids),
+  };
+}
+
 function normalizedAccountScore(candidate) {
   return (
     (candidate.account.inflight + 1) /
@@ -382,14 +470,26 @@ function normalizedAccountScore(candidate) {
   );
 }
 
-function chooseAccountCandidate(provider, candidates) {
+function chooseAccountCandidate(provider, candidates, accountCursor = provider.accountCursor) {
   if (candidates.length === 0) return null;
-  const minimumScore = Math.min(...candidates.map(normalizedAccountScore));
-  const tied = candidates.filter(
-    (candidate) => normalizedAccountScore(candidate) === minimumScore,
-  );
-  const selected = tied[provider.accountCursor % tied.length];
-  return selected || null;
+  let minimumScore = Number.POSITIVE_INFINITY;
+  let tiedCount = 0;
+  for (const candidate of candidates) {
+    const score = normalizedAccountScore(candidate);
+    if (score < minimumScore) {
+      minimumScore = score;
+      tiedCount = 1;
+    } else if (score === minimumScore) {
+      tiedCount += 1;
+    }
+  }
+  let tiedIndex = accountCursor % tiedCount;
+  for (const candidate of candidates) {
+    if (normalizedAccountScore(candidate) !== minimumScore) continue;
+    if (tiedIndex === 0) return candidate;
+    tiedIndex -= 1;
+  }
+  return null;
 }
 
 function candidateIdentity(candidate) {
@@ -474,6 +574,75 @@ function normalizeExcludedCandidateIds(excludedCandidateIds) {
     : new Set(excludedCandidateIds || []);
 }
 
+/** discovery constraint 保留规则事实；已存在的 binding hit 固定标记为 affinity。 */
+function resolveAffinityProviderRuleMetadata(affinity, affinityOrigin) {
+  if (affinityOrigin !== "discovery_constraint") {
+    return {
+      providerRuleId: null,
+      providerRuleMode: null,
+      providerRuleTier: "affinity",
+    };
+  }
+  if (
+    affinity?.providerRuleTier === "exclusive" &&
+    affinity.providerRuleMode === "exclusive" &&
+    typeof affinity.providerRuleId === "string"
+  ) {
+    return {
+      providerRuleId: affinity.providerRuleId,
+      providerRuleMode: "exclusive",
+      providerRuleTier: "exclusive",
+    };
+  }
+  if (
+    (affinity?.providerRuleTier === "preferred" || affinity?.providerRuleTier === "fallback") &&
+    affinity.providerRuleMode === "fallback" &&
+    typeof affinity.providerRuleId === "string"
+  ) {
+    return {
+      providerRuleId: affinity.providerRuleId,
+      providerRuleMode: "fallback",
+      providerRuleTier: affinity.providerRuleTier,
+    };
+  }
+  if (
+    affinity?.providerRuleTier === "default" &&
+    affinity.providerRuleId == null &&
+    affinity.providerRuleMode == null
+  ) {
+    return {
+      providerRuleId: null,
+      providerRuleMode: null,
+      providerRuleTier: "default",
+    };
+  }
+  return {
+    providerRuleId: null,
+    providerRuleMode: null,
+    providerRuleTier: "affinity",
+  };
+}
+
+/** 将单条命中规则投影成候选的稳定五值 tier metadata。 */
+function buildProviderRuleMetadata(selectionRule, providerId) {
+  if (!selectionRule) {
+    return {
+      providerRuleId: null,
+      providerRuleMode: null,
+      providerRuleTier: "default",
+    };
+  }
+  return {
+    providerRuleId: selectionRule.id,
+    providerRuleMode: selectionRule.mode,
+    providerRuleTier: selectionRule.mode === "exclusive"
+      ? "exclusive"
+      : selectionRule.providerIds.has(providerId)
+        ? "preferred"
+        : "fallback",
+  };
+}
+
 function buildStaticDispatchCandidates(runtime, requestTask, excludedCandidateIds) {
   if (
     requestTask?.endpointKind &&
@@ -485,11 +654,21 @@ function buildStaticDispatchCandidates(runtime, requestTask, excludedCandidateId
   const rawAffinity = requestTask?.affinity || null;
   const affinity = rawAffinity?.providerId || rawAffinity?.accountId ? rawAffinity : null;
   const modelRoutingEnabled = runtime.config?.model_routing?.enabled === true;
+  const selectionRule = affinity
+    ? null
+    : resolveProviderSelectionRule(
+        runtime.config?.model_routing,
+        requestTask?.requestedModel ?? null,
+      );
   const excluded = normalizeExcludedCandidateIds(excludedCandidateIds);
   const candidates = [];
   for (const provider of runtime.providers) {
     if (
       provider.config.enabled === false ||
+      (
+        selectionRule?.mode === "exclusive" &&
+        !selectionRule.providerIds.has(provider.id)
+      ) ||
       (affinity?.providerId && provider.id !== affinity.providerId) ||
       (
         affinity?.providerRuntimeIdentity &&
@@ -529,6 +708,9 @@ function buildStaticDispatchCandidates(runtime, requestTask, excludedCandidateId
         weight: positiveInteger(provider.config.weight, 1),
         routeId: route.routeId,
         routedModel: route.routedModel,
+        ...(affinity
+          ? resolveAffinityProviderRuleMetadata(affinity, requestTask?.affinityOrigin)
+          : buildProviderRuleMetadata(selectionRule, provider.id)),
       };
       const currentHealthRoute = affinity?.routeId
         ? (provider.config.model_routing?.routes || []).find(
@@ -570,7 +752,7 @@ export function listProviderPoolAffinityCandidates(runtime, requestTask) {
   }
   const staticCandidates = buildStaticDispatchCandidates(
     runtime,
-    { ...requestTask, affinity: null },
+    { ...requestTask, affinity: null, affinityOrigin: null },
     new Set(),
   )
     .slice()
@@ -579,52 +761,62 @@ export function listProviderPoolAffinityCandidates(runtime, requestTask) {
       left.provider.index - right.provider.index ||
       left.account.index - right.account.index,
     );
+  const affinityIndex = buildAffinityCandidateIndex(staticCandidates);
   const candidates = [];
-  if (runtime.config?.selection?.mode === "weighted_share") {
-    const dispatchCandidates = buildDispatchCandidates(runtime, staticCandidates);
-    const simulation = {
-      weightedCredits: new Map(runtime.weightedCredits),
-      weightedActiveIds: new Set(runtime.weightedActiveIds),
-    };
-    let remaining = dispatchCandidates.slice();
-    const selectedProviders = new Set();
-    while (remaining.length > 0) {
-      const selection = chooseWeightedCandidate(simulation, remaining);
-      commitWeightedCandidate(simulation, selection);
-      const selectedCandidate = selection.candidate;
-      selectedProviders.add(selectedCandidate.provider);
-      candidates.push(
-        selectedCandidate,
-        ...staticCandidates.filter((candidate) =>
-          candidate.provider === selectedCandidate.provider &&
-          candidate.identity !== selectedCandidate.identity
-        ),
-      );
-      remaining = remaining.filter(
-        (candidate) => candidate.provider !== selectedCandidate.provider,
-      );
+  const dispatchCandidates = buildAffinityDispatchCandidates(
+    runtime,
+    affinityIndex.candidatesByProvider,
+  );
+  const simulation = {
+    weightedCredits: new Map(runtime.weightedCredits),
+    weightedActiveIds: new Set(runtime.weightedActiveIds),
+    priorityLastGrantIndexes: new Map(runtime.priorityLastGrantIndexes),
+    accountCursors: new Map(
+      runtime.providers.map((provider) => [provider.id, provider.accountCursor]),
+    ),
+  };
+  const selectedIdentities = new Set(
+    dispatchCandidates.map((candidate) => candidate.identity),
+  );
+  const preferred = dispatchCandidates.filter(
+    (candidate) => candidate.providerRuleTier === "preferred",
+  );
+  const fallback = dispatchCandidates.filter(
+    (candidate) => candidate.providerRuleTier === "fallback",
+  );
+  const dispatchBuckets = preferred.length > 0 || fallback.length > 0
+    ? [preferred, fallback]
+    : [dispatchCandidates];
+  const selectedScopeKeys = new Set();
+  for (const bucket of dispatchBuckets) {
+    const remainingScopes = bucket.filter(
+      (candidate) => !selectedScopeKeys.has(
+        affinityIndex.metadataByCandidate.get(candidate).scopeKey,
+      ),
+    );
+    for (const candidate of orderAffinityDispatchCandidates(
+      runtime,
+      simulation,
+      remainingScopes,
+      affinityIndex.metadataByCandidate,
+    )) {
+      selectedScopeKeys.add(affinityIndex.metadataByCandidate.get(candidate).scopeKey);
+      candidates.push(candidate);
     }
-    // 暂不可 dispatch 的静态状态域仍参与 discovery，但不得排在真实下一 grant 之前。
-    candidates.push(...staticCandidates.filter(
-      (candidate) => !selectedProviders.has(candidate.provider),
-    ));
-  } else {
-    candidates.push(...staticCandidates);
   }
+  // 暂不可 dispatch 的静态状态域仍参与 discovery，但排在全部当前可派发 tier 之后。
+  candidates.push(...staticCandidates.filter(
+    (candidate) => !selectedIdentities.has(candidate.identity),
+  ));
   const seenScopes = new Set();
   const result = [];
   for (const candidate of candidates) {
-    const stateNamespace =
-      candidate.provider.config.state_namespace || candidate.provider.id;
-    const providerEndpointIdentity = candidate.provider.config.base_url;
-    const accountStateScopeId =
-      candidate.account.config.state_scope_id || candidate.account.id;
-    const scopeKey = JSON.stringify([
+    const {
       stateNamespace,
       providerEndpointIdentity,
       accountStateScopeId,
-      candidate.routedModel,
-    ]);
+      scopeKey,
+    } = affinityIndex.metadataByCandidate.get(candidate);
     if (seenScopes.has(scopeKey)) continue;
     seenScopes.add(scopeKey);
     result.push(Object.freeze({
@@ -636,6 +828,9 @@ export function listProviderPoolAffinityCandidates(runtime, requestTask) {
       accountRuntimeIdentity: candidate.account.runtimeIdentity,
       routedModel: candidate.routedModel,
       routeId: candidate.routeId || null,
+      providerRuleId: candidate.providerRuleId,
+      providerRuleMode: candidate.providerRuleMode,
+      providerRuleTier: candidate.providerRuleTier,
       stateNamespace,
       configIdentity: candidate.account.runtimeIdentity,
     }));
@@ -643,42 +838,365 @@ export function listProviderPoolAffinityCandidates(runtime, requestTask) {
   return Object.freeze(result);
 }
 
-function buildDispatchCandidates(runtime, staticCandidates) {
+function buildAffinityCandidateIndex(candidates) {
+  const metadataByCandidate = new Map();
+  const candidatesByProvider = new Map();
+  for (const candidate of candidates) {
+    const stateNamespace = candidate.provider.config.state_namespace || candidate.provider.id;
+    const providerEndpointIdentity = candidate.provider.config.base_url;
+    const accountStateScopeId = candidate.account.config.state_scope_id || candidate.account.id;
+    metadataByCandidate.set(candidate, {
+      stateNamespace,
+      providerEndpointIdentity,
+      accountStateScopeId,
+      scopeKey: JSON.stringify([
+        stateNamespace,
+        providerEndpointIdentity,
+        accountStateScopeId,
+        candidate.routedModel,
+      ]),
+    });
+    const providerCandidates = candidatesByProvider.get(candidate.provider) || [];
+    providerCandidates.push(candidate);
+    candidatesByProvider.set(candidate.provider, providerCandidates);
+  }
+  return { metadataByCandidate, candidatesByProvider };
+}
+
+function normalizedProviderScore(candidate) {
+  return (candidate.provider.inflight + 1) /
+    positiveInteger(candidate.effectiveProviderConcurrency, 1);
+}
+
+function createAffinityAccountSelector(candidates, metadataByCandidate) {
+  const groupsByScore = new Map();
+  const entriesByScopeKey = new Map();
+  for (const candidate of candidates) {
+    const score = normalizedAccountScore(candidate);
+    let group = groupsByScore.get(score);
+    if (!group) {
+      group = {
+        score,
+        candidates: [],
+        active: [],
+        fenwick: null,
+        activeCount: 0,
+      };
+      groupsByScore.set(score, group);
+    }
+    const index = group.candidates.length;
+    group.candidates.push(candidate);
+    group.active.push(true);
+    group.activeCount += 1;
+    const scopeKey = metadataByCandidate.get(candidate).scopeKey;
+    const entries = entriesByScopeKey.get(scopeKey) || [];
+    entries.push({ group, index });
+    entriesByScopeKey.set(scopeKey, entries);
+  }
+  const groups = [...groupsByScore.values()].sort((left, right) => left.score - right.score);
+  for (const group of groups) {
+    group.fenwick = new Array(group.candidates.length + 1).fill(0);
+    for (let index = 0; index < group.candidates.length; index += 1) {
+      for (
+        let treeIndex = index + 1;
+        treeIndex < group.fenwick.length;
+        treeIndex += treeIndex & -treeIndex
+      ) {
+        group.fenwick[treeIndex] += 1;
+      }
+    }
+  }
+  let minimumGroupIndex = 0;
+  const removeEntry = (entry) => {
+    if (!entry.group.active[entry.index]) return;
+    entry.group.active[entry.index] = false;
+    entry.group.activeCount -= 1;
+    for (
+      let treeIndex = entry.index + 1;
+      treeIndex < entry.group.fenwick.length;
+      treeIndex += treeIndex & -treeIndex
+    ) {
+      entry.group.fenwick[treeIndex] -= 1;
+    }
+  };
+  const selectActiveIndex = (group, rank) => {
+    let index = 0;
+    let step = 1;
+    while ((step << 1) < group.fenwick.length) step <<= 1;
+    for (; step > 0; step >>= 1) {
+      const next = index + step;
+      if (next < group.fenwick.length && group.fenwick[next] <= rank) {
+        index = next;
+        rank -= group.fenwick[next];
+      }
+    }
+    return index;
+  };
+  return {
+    removeScope(scopeKey) {
+      for (const entry of entriesByScopeKey.get(scopeKey) || []) removeEntry(entry);
+      entriesByScopeKey.delete(scopeKey);
+      while (
+        minimumGroupIndex < groups.length &&
+        groups[minimumGroupIndex].activeCount === 0
+      ) {
+        minimumGroupIndex += 1;
+      }
+    },
+    choose(accountCursor) {
+      const group = groups[minimumGroupIndex] || null;
+      if (!group || group.activeCount === 0) return null;
+      const rank = accountCursor % group.activeCount;
+      return group.candidates[selectActiveIndex(group, rank)] || null;
+    },
+  };
+}
+
+function createAffinityPrioritySelector(providerStates) {
+  const groupsByPriority = new Map();
+  const orderedGroups = [];
+  const compareGroups = (left, right) =>
+    left.priority - right.priority || left.score - right.score;
+  const insertOrdered = (items, value, compare) => {
+    let low = 0;
+    let high = items.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (compare(items[middle], value) < 0) low = middle + 1;
+      else high = middle;
+    }
+    items.splice(low, 0, value);
+  };
+  const getGroup = (proposal) => {
+    let groupsByScore = groupsByPriority.get(proposal.priority);
+    if (!groupsByScore) {
+      groupsByScore = new Map();
+      groupsByPriority.set(proposal.priority, groupsByScore);
+    }
+    const score = normalizedProviderScore(proposal);
+    let group = groupsByScore.get(score);
+    if (!group) {
+      group = { priority: proposal.priority, score, providerStates: [] };
+      groupsByScore.set(score, group);
+      insertOrdered(orderedGroups, group, compareGroups);
+    }
+    return group;
+  };
+  const removeFromGroup = (providerState) => {
+    const group = providerState.priorityGroup;
+    if (!group) return;
+    const index = group.providerStates.indexOf(providerState);
+    if (index >= 0) group.providerStates.splice(index, 1);
+    providerState.priorityGroup = null;
+    if (group.providerStates.length > 0) return;
+    const groupsByScore = groupsByPriority.get(group.priority);
+    groupsByScore?.delete(group.score);
+    if (groupsByScore?.size === 0) groupsByPriority.delete(group.priority);
+    const groupIndex = orderedGroups.indexOf(group);
+    if (groupIndex >= 0) orderedGroups.splice(groupIndex, 1);
+  };
+  const addToGroup = (providerState, group) => {
+    insertOrdered(
+      group.providerStates,
+      providerState,
+      (left, right) => left.provider.index - right.provider.index,
+    );
+    providerState.priorityGroup = group;
+  };
+  const update = (providerState, proposal) => {
+    const nextGroup = proposal ? getGroup(proposal) : null;
+    if (providerState.priorityGroup !== nextGroup) {
+      removeFromGroup(providerState);
+      if (nextGroup) addToGroup(providerState, nextGroup);
+    }
+    providerState.proposal = proposal;
+  };
+  for (const providerState of providerStates.values()) {
+    update(providerState, providerState.proposal);
+  }
+  return {
+    update,
+    choose(lastGrantIndexes) {
+      const minimumGroup = orderedGroups[0] || null;
+      const providerGroup = minimumGroup?.providerStates || [];
+      if (providerGroup.length === 0) return null;
+      const lastGrantIndex = lastGrantIndexes.get(minimumGroup.priority);
+      if (!Number.isSafeInteger(lastGrantIndex)) return providerGroup[0].proposal;
+      let low = 0;
+      let high = providerGroup.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (providerGroup[middle].provider.index <= lastGrantIndex) low = middle + 1;
+        else high = middle;
+      }
+      return (providerGroup[low] || providerGroup[0]).proposal;
+    },
+  };
+}
+
+function orderAffinityDispatchCandidates(
+  runtime,
+  simulation,
+  dispatchCandidates,
+  metadataByCandidate,
+) {
+  const ordered = [];
+  const providerStates = new Map();
+  const providerStatesByScopeKey = new Map();
+  let prioritySelector = null;
+  for (const candidate of dispatchCandidates) {
+    let providerState = providerStates.get(candidate.provider);
+    if (!providerState) {
+      providerState = { provider: candidate.provider, candidates: [], proposal: null };
+      providerStates.set(candidate.provider, providerState);
+    }
+    providerState.candidates.push(candidate);
+    const scopeKey = metadataByCandidate.get(candidate).scopeKey;
+    const affectedStates = providerStatesByScopeKey.get(scopeKey) || new Set();
+    affectedStates.add(providerState);
+    providerStatesByScopeKey.set(scopeKey, affectedStates);
+  }
+  for (const providerState of providerStates.values()) {
+    providerState.accountSelector = createAffinityAccountSelector(
+      providerState.candidates,
+      metadataByCandidate,
+    );
+    providerState.candidates = null;
+  }
+  const refreshProviderProposal = (providerState) => {
+    const proposal = providerState.accountSelector.choose(
+      simulation.accountCursors.get(providerState.provider.id),
+    );
+    if (prioritySelector) prioritySelector.update(providerState, proposal);
+    else providerState.proposal = proposal;
+  };
+  for (const providerState of providerStates.values()) {
+    refreshProviderProposal(providerState);
+  }
+  if (runtime.config?.selection?.mode !== "weighted_share") {
+    prioritySelector = createAffinityPrioritySelector(providerStates);
+  }
+
+  while (providerStatesByScopeKey.size > 0) {
+    let selectedProviderCandidate = null;
+    if (runtime.config?.selection?.mode === "weighted_share") {
+      const providerCandidates = runtime.providers
+        .map((provider) => providerStates.get(provider)?.proposal || null)
+        .filter(Boolean);
+      const selection = chooseWeightedCandidate(simulation, providerCandidates);
+      commitWeightedCandidate(simulation, selection);
+      selectedProviderCandidate = selection.candidate;
+    } else {
+      selectedProviderCandidate = prioritySelector.choose(
+        simulation.priorityLastGrantIndexes,
+      );
+      simulation.priorityLastGrantIndexes.set(
+        selectedProviderCandidate.priority,
+        selectedProviderCandidate.provider.index,
+      );
+    }
+
+    ordered.push(selectedProviderCandidate);
+    simulation.accountCursors.set(
+      selectedProviderCandidate.provider.id,
+      (simulation.accountCursors.get(selectedProviderCandidate.provider.id) || 0) + 1,
+    );
+    const selectedScopeKey = metadataByCandidate.get(selectedProviderCandidate).scopeKey;
+    const affectedStates = providerStatesByScopeKey.get(selectedScopeKey) || new Set();
+    providerStatesByScopeKey.delete(selectedScopeKey);
+    for (const providerState of affectedStates) {
+      providerState.accountSelector.removeScope(selectedScopeKey);
+      refreshProviderProposal(providerState);
+    }
+  }
+  return ordered;
+}
+
+/** 按 Provider 建立静态候选局部索引，reservation 重试不再扫描候选总表。 */
+function buildStaticCandidatesByProvider(staticCandidates) {
+  const candidatesByProvider = new Map();
+  for (const candidate of staticCandidates) {
+    const providerCandidates = candidatesByProvider.get(candidate.provider) || [];
+    providerCandidates.push(candidate);
+    candidatesByProvider.set(candidate.provider, providerCandidates);
+  }
+  return candidatesByProvider;
+}
+
+function buildProviderDispatchCandidates(
+  runtime,
+  provider,
+  staticCandidates,
+  reservationRejectedCandidateIds = null,
+) {
+  if (
+    !provider.available ||
+    provider.inflight >= positiveInteger(provider.config.max_concurrency, 1)
+  ) {
+    return [];
+  }
+  return staticCandidates
+    .filter((candidate) =>
+      !reservationRejectedCandidateIds?.has(candidate.identity) &&
+      candidate.account.available &&
+      candidate.account.inflight < positiveInteger(candidate.account.config.max_concurrency, 1),
+    )
+    .map((candidate) => {
+      const health = getCandidateHealthDecision(runtime, candidate);
+      if (
+        !health.decision.allowed ||
+        provider.inflight >= health.decision.effectiveConcurrency
+      ) {
+        return null;
+      }
+      candidate.healthTarget = health.target;
+      candidate.healthDecision = health.decision;
+      candidate.effectiveProviderConcurrency = health.decision.effectiveConcurrency;
+      candidate.weight =
+        positiveInteger(provider.config.weight, 1) *
+        health.decision.recoveryFactorBps;
+      return candidate;
+    })
+    .filter(Boolean);
+}
+
+function buildAffinityDispatchCandidates(runtime, candidatesByProvider) {
+  return runtime.providers.flatMap((provider) => buildProviderDispatchCandidates(
+    runtime,
+    provider,
+    candidatesByProvider.get(provider) || [],
+  ));
+}
+
+function buildDispatchCandidates(
+  runtime,
+  staticCandidatesByProvider,
+  reservationRejectedCandidateIds,
+) {
   const candidates = [];
   for (const provider of runtime.providers) {
-    if (
-      !provider.available ||
-      provider.inflight >= positiveInteger(provider.config.max_concurrency, 1)
-    ) {
-      continue;
-    }
-    const accountCandidates = staticCandidates
-      .filter((candidate) =>
-        candidate.provider === provider &&
-        candidate.account.available &&
-        candidate.account.inflight < positiveInteger(candidate.account.config.max_concurrency, 1),
-      )
-      .map((candidate) => {
-        const health = getCandidateHealthDecision(runtime, candidate);
-        if (
-          !health.decision.allowed ||
-          provider.inflight >= health.decision.effectiveConcurrency
-        ) {
-          return null;
-        }
-        candidate.healthTarget = health.target;
-        candidate.healthDecision = health.decision;
-        candidate.effectiveProviderConcurrency = health.decision.effectiveConcurrency;
-        candidate.weight =
-          positiveInteger(provider.config.weight, 1) *
-          health.decision.recoveryFactorBps;
-        return candidate;
-      })
-      .filter(Boolean);
+    const accountCandidates = buildProviderDispatchCandidates(
+      runtime,
+      provider,
+      staticCandidatesByProvider.get(provider) || [],
+      reservationRejectedCandidateIds,
+    );
     const selected = chooseAccountCandidate(provider, accountCandidates);
     if (selected) candidates.push(selected);
   }
   return candidates;
+}
+
+/** fallback 规则只在没有任何可派发 preferred 候选时进入 fallback tier。 */
+function selectProviderRuleDispatchTier(candidates) {
+  const preferred = candidates.filter(
+    (candidate) => candidate.providerRuleTier === "preferred",
+  );
+  if (preferred.length > 0) return preferred;
+  const fallback = candidates.filter(
+    (candidate) => candidate.providerRuleTier === "fallback",
+  );
+  return fallback.length > 0 ? fallback : candidates;
 }
 
 /**
@@ -694,18 +1212,22 @@ export function hasStaticProviderPoolCandidate(runtime, requestTask, options = {
 }
 
 function syncWeightedCandidateSet(runtime, candidates) {
+  if (candidates.length === 0 && runtime.weightedActiveIds.size === 0) return;
   const activeIds = new Set(candidates.map((candidate) => candidate.provider.id));
+  let changed = activeIds.size !== runtime.weightedActiveIds.size;
   for (const providerId of runtime.weightedActiveIds) {
     if (!activeIds.has(providerId)) {
-      runtime.weightedCredits.delete(providerId);
+      changed = runtime.weightedCredits.delete(providerId) || changed;
     }
   }
   for (const providerId of activeIds) {
     if (!runtime.weightedActiveIds.has(providerId)) {
       runtime.weightedCredits.set(providerId, 0);
+      changed = true;
     }
   }
   runtime.weightedActiveIds = activeIds;
+  if (changed) advanceSelectionRevision(runtime);
 }
 
 function chooseWeightedCandidate(runtime, candidates) {
@@ -734,27 +1256,48 @@ function chooseWeightedCandidate(runtime, candidates) {
 }
 
 function commitWeightedCandidate(runtime, selection) {
+  let changed = false;
   for (const [providerId, credit] of selection.nextCredits) {
+    if (!runtime.weightedCredits.has(providerId) || runtime.weightedCredits.get(providerId) !== credit) {
+      changed = true;
+    }
     runtime.weightedCredits.set(providerId, credit);
   }
+  if (changed) advanceSelectionRevision(runtime);
 }
 
 function choosePriorityCandidate(runtime, candidates) {
   syncWeightedCandidateSet(runtime, []);
-  const minimumPriority = Math.min(...candidates.map((candidate) => candidate.priority));
-  const tier = candidates.filter((candidate) => candidate.priority === minimumPriority);
-  const normalizedScore = (candidate) =>
-    (candidate.provider.inflight + 1) /
-    positiveInteger(candidate.effectiveProviderConcurrency, 1);
-  const minimumScore = Math.min(...tier.map(normalizedScore));
-  const tied = tier
-    .filter((candidate) => normalizedScore(candidate) === minimumScore)
-    .sort((left, right) => left.provider.index - right.provider.index);
-  const lastGrantIndex = runtime.priorityLastGrantIndexes.get(minimumPriority);
-  if (Number.isSafeInteger(lastGrantIndex)) {
-    return tied.find((candidate) => candidate.provider.index > lastGrantIndex) || tied[0];
+  let minimumPriority = Number.POSITIVE_INFINITY;
+  let minimumScore = Number.POSITIVE_INFINITY;
+  for (const candidate of candidates) {
+    if (candidate.priority > minimumPriority) continue;
+    const score = (candidate.provider.inflight + 1) /
+      positiveInteger(candidate.effectiveProviderConcurrency, 1);
+    if (candidate.priority < minimumPriority) {
+      minimumPriority = candidate.priority;
+      minimumScore = score;
+    } else if (score < minimumScore) {
+      minimumScore = score;
+    }
   }
-  return tied[0];
+  const lastGrantIndex = runtime.priorityLastGrantIndexes.get(minimumPriority);
+  let first = null;
+  let afterLastGrant = null;
+  for (const candidate of candidates) {
+    const score = (candidate.provider.inflight + 1) /
+      positiveInteger(candidate.effectiveProviderConcurrency, 1);
+    if (candidate.priority !== minimumPriority || score !== minimumScore) continue;
+    if (!first || candidate.provider.index < first.provider.index) first = candidate;
+    if (
+      Number.isSafeInteger(lastGrantIndex) &&
+      candidate.provider.index > lastGrantIndex &&
+      (!afterLastGrant || candidate.provider.index < afterLastGrant.provider.index)
+    ) {
+      afterLastGrant = candidate;
+    }
+  }
+  return afterLastGrant || first;
 }
 
 function hasGlobalCapacity(runtime) {
@@ -783,96 +1326,140 @@ export function tryAcquireCompositeLease(runtime, requestTask, options = {}) {
   if (!hasGlobalCapacity(runtime)) {
     return { lease: null, reason: "global_capacity" };
   }
-  const candidates = buildDispatchCandidates(runtime, staticCandidates);
-  if (candidates.length === 0) {
-    return { lease: null, reason: "temporarily_unavailable" };
-  }
-  const weightedSelection = runtime.config?.selection?.mode === "weighted_share"
-    ? chooseWeightedCandidate(runtime, candidates)
-    : null;
-  const selected = weightedSelection
-    ? weightedSelection.candidate
-    : choosePriorityCandidate(runtime, candidates);
-
-  // 上方到计数递增之间没有 await；任何边界失效都必须零修改返回。
-  if (
-    !hasGlobalCapacity(runtime) ||
-    !selected.provider.available ||
-    !selected.account.available ||
-    selected.provider.inflight >= selected.effectiveProviderConcurrency ||
-    selected.account.inflight >= positiveInteger(selected.account.config.max_concurrency, 1)
-  ) {
-    return { lease: null, reason: "reservation_lost" };
-  }
-  const configuredProviderConcurrency = positiveInteger(
-    selected.provider.config.max_concurrency,
-    1,
-  );
-  const healthReservation = normalizeHealthDecision(
-    runtime.healthHooks?.reserve
-      ? runtime.healthHooks.reserve(selected.healthTarget, {
-          configuredConcurrency: configuredProviderConcurrency,
-        })
-      : selected.healthDecision,
-    configuredProviderConcurrency,
-  );
-  if (!healthReservation.allowed) {
-    return { lease: null, reason: "temporarily_unavailable" };
-  }
-  if (
-    !hasGlobalCapacity(runtime) ||
-    selected.provider.inflight >= healthReservation.effectiveConcurrency ||
-    selected.account.inflight >= positiveInteger(selected.account.config.max_concurrency, 1)
-  ) {
-    if (healthReservation.probeToken && runtime.healthHooks?.releaseProbe) {
-      runtime.healthHooks.releaseProbe(healthReservation.probeToken);
+  const staticCandidatesByProvider = buildStaticCandidatesByProvider(staticCandidates);
+  const reservationRejectedCandidateIds = new Set();
+  const weightedFairnessRuntime = isAffinityDiscoveryRequestTask(requestTask)
+    ? {
+        weightedCredits: new Map(runtime.weightedCredits),
+        weightedActiveIds: new Set(runtime.weightedActiveIds),
+      }
+    : runtime;
+  while (true) {
+    const candidates = selectProviderRuleDispatchTier(
+      buildDispatchCandidates(
+        runtime,
+        staticCandidatesByProvider,
+        reservationRejectedCandidateIds,
+      ),
+    );
+    if (candidates.length === 0) {
+      if (runtime.config?.selection?.mode === "weighted_share") {
+        syncWeightedCandidateSet(weightedFairnessRuntime, []);
+      }
+      return { lease: null, reason: "temporarily_unavailable" };
     }
-    return { lease: null, reason: "reservation_lost" };
+    const weightedSelection = runtime.config?.selection?.mode === "weighted_share"
+      ? chooseWeightedCandidate(weightedFairnessRuntime, candidates)
+      : null;
+    const selected = weightedSelection
+      ? weightedSelection.candidate
+      : choosePriorityCandidate(runtime, candidates);
+
+    // health refresh 可同步唤醒其它 waiter；候选边界失效时在本次调用内重算 tier。
+    if (!hasGlobalCapacity(runtime)) {
+      return { lease: null, reason: "reservation_lost" };
+    }
+    if (
+      !selected.provider.available ||
+      !selected.account.available ||
+      selected.provider.inflight >= selected.effectiveProviderConcurrency ||
+      selected.account.inflight >= positiveInteger(selected.account.config.max_concurrency, 1)
+    ) {
+      reservationRejectedCandidateIds.add(selected.identity);
+      continue;
+    }
+    const configuredProviderConcurrency = positiveInteger(
+      selected.provider.config.max_concurrency,
+      1,
+    );
+    const selectionRevisionBeforeReserve = readSelectionRevision(runtime);
+    const healthReservation = normalizeHealthDecision(
+      runtime.healthHooks?.reserve
+        ? runtime.healthHooks.reserve(selected.healthTarget, {
+            configuredConcurrency: configuredProviderConcurrency,
+          })
+        : selected.healthDecision,
+      configuredProviderConcurrency,
+    );
+    if (readSelectionRevision(runtime) !== selectionRevisionBeforeReserve) {
+      if (healthReservation.probeToken && runtime.healthHooks?.releaseProbe) {
+        runtime.healthHooks.releaseProbe(healthReservation.probeToken);
+      }
+      continue;
+    }
+    if (!healthReservation.allowed) {
+      if (healthReservation.probeToken && runtime.healthHooks?.releaseProbe) {
+        runtime.healthHooks.releaseProbe(healthReservation.probeToken);
+      }
+      reservationRejectedCandidateIds.add(selected.identity);
+      continue;
+    }
+    if (
+      !hasGlobalCapacity(runtime) ||
+      selected.provider.inflight >= healthReservation.effectiveConcurrency ||
+      selected.account.inflight >= positiveInteger(selected.account.config.max_concurrency, 1)
+    ) {
+      if (healthReservation.probeToken && runtime.healthHooks?.releaseProbe) {
+        runtime.healthHooks.releaseProbe(healthReservation.probeToken);
+      }
+      if (!hasGlobalCapacity(runtime)) {
+        return { lease: null, reason: "reservation_lost" };
+      }
+      reservationRejectedCandidateIds.add(selected.identity);
+      continue;
+    }
+    if (weightedSelection) {
+      commitWeightedCandidate(weightedFairnessRuntime, weightedSelection);
+    } else {
+      runtime.priorityLastGrantIndexes.set(selected.priority, selected.provider.index);
+    }
+    runtime.globalInflight += 1;
+    selected.provider.inflight += 1;
+    selected.account.inflight += 1;
+    selected.provider.identityEntry.inflight += 1;
+    selected.account.identityEntry.inflight += 1;
+    selected.provider.accountCursor += 1;
+    advanceSelectionRevision(runtime);
+    const acquiredAtMs = Date.now();
+    const lease = {
+      id: `pool-lease-${runtime.nextLeaseId++}`,
+      released: false,
+      acquiredAtMs,
+      releasedAtMs: null,
+      providerId: selected.provider.id,
+      accountId: selected.account.id,
+      candidateId: selected.identity,
+      routeId: selected.routeId,
+      providerRuleId: selected.providerRuleId,
+      providerRuleMode: selected.providerRuleMode,
+      providerRuleTier: selected.providerRuleTier,
+      healthRouteId: selected.healthRouteId || null,
+      healthRouteKnown: selected.healthRouteKnown !== false,
+      routedModel: selected.routedModel,
+      configRevision: runtime.configRevision,
+      selectionMode: runtime.config?.selection?.mode === "weighted_share"
+        ? "weighted_share"
+        : "priority_overflow",
+      providerConfig: selected.provider.config,
+      accountConfig: selected.account.config,
+      providerRuntime: selected.provider,
+      accountRuntime: selected.account,
+      providerRuntimeIdentity: selected.provider.runtimeIdentity,
+      accountRuntimeIdentity: selected.account.runtimeIdentity,
+      credentialVersion: selected.account.credentialVersion,
+      providerIdentityEntry: selected.provider.identityEntry,
+      accountIdentityEntry: selected.account.identityEntry,
+      routeRuntimeIdentity: selected.routeRuntimeIdentity,
+      healthRouteRuntimeIdentity: selected.healthRouteRuntimeIdentity,
+      healthProbeToken: healthReservation.probeToken || null,
+      healthContext: healthReservation.healthContext || null,
+      healthHalfOpenProbe: healthReservation.halfOpenProbe === true,
+      healthRecoveryFactorBps: healthReservation.recoveryFactorBps,
+      healthEffectiveConcurrency: healthReservation.effectiveConcurrency,
+      healthReasonBefore: healthReservation.reason,
+    };
+    return { lease, reason: null };
   }
-  if (weightedSelection) commitWeightedCandidate(runtime, weightedSelection);
-  else runtime.priorityLastGrantIndexes.set(selected.priority, selected.provider.index);
-  runtime.globalInflight += 1;
-  selected.provider.inflight += 1;
-  selected.account.inflight += 1;
-  selected.provider.identityEntry.inflight += 1;
-  selected.account.identityEntry.inflight += 1;
-  selected.provider.accountCursor += 1;
-  const acquiredAtMs = Date.now();
-  const lease = {
-    id: `pool-lease-${runtime.nextLeaseId++}`,
-    released: false,
-    acquiredAtMs,
-    releasedAtMs: null,
-    providerId: selected.provider.id,
-    accountId: selected.account.id,
-    candidateId: selected.identity,
-    routeId: selected.routeId,
-    healthRouteId: selected.healthRouteId || null,
-    healthRouteKnown: selected.healthRouteKnown !== false,
-    routedModel: selected.routedModel,
-    configRevision: runtime.configRevision,
-    selectionMode: runtime.config?.selection?.mode === "weighted_share"
-      ? "weighted_share"
-      : "priority_overflow",
-    providerConfig: selected.provider.config,
-    accountConfig: selected.account.config,
-    providerRuntime: selected.provider,
-    accountRuntime: selected.account,
-    providerRuntimeIdentity: selected.provider.runtimeIdentity,
-    accountRuntimeIdentity: selected.account.runtimeIdentity,
-    credentialVersion: selected.account.credentialVersion,
-    providerIdentityEntry: selected.provider.identityEntry,
-    accountIdentityEntry: selected.account.identityEntry,
-    routeRuntimeIdentity: selected.routeRuntimeIdentity,
-    healthRouteRuntimeIdentity: selected.healthRouteRuntimeIdentity,
-    healthProbeToken: healthReservation.probeToken || null,
-    healthContext: healthReservation.healthContext || null,
-    healthHalfOpenProbe: healthReservation.halfOpenProbe === true,
-    healthRecoveryFactorBps: healthReservation.recoveryFactorBps,
-    healthEffectiveConcurrency: healthReservation.effectiveConcurrency,
-    healthReasonBefore: healthReservation.reason,
-  };
-  return { lease, reason: null };
 }
 
 /** 幂等释放复合租约；重复调用返回 false，计数异常则直接抛错。 */
@@ -894,6 +1481,7 @@ export function releaseCompositeLease(runtime, lease) {
   lease.accountRuntime.inflight -= 1;
   lease.providerIdentityEntry.inflight -= 1;
   lease.accountIdentityEntry.inflight -= 1;
+  advanceSelectionRevision(runtime);
   if (lease.healthProbeToken && runtime.healthHooks?.releaseProbe) {
     runtime.healthHooks.releaseProbe(lease.healthProbeToken);
   }
@@ -915,6 +1503,31 @@ function isTemporaryDispatchReason(reason) {
     reason === "reservation_lost";
 }
 
+/** 只有 discovery 生成的 concrete affinity constraint 才允许在 waiter 重试前刷新。 */
+function isAffinityDiscoveryRequestTask(requestTask) {
+  return Boolean(
+    requestTask?.affinity && requestTask.affinityOrigin === "discovery_constraint",
+  );
+}
+
+function refreshDispatchWaiterRequestTask(runtime, ticket) {
+  if (
+    typeof ticket?.refreshRequestTask !== "function" ||
+    !isAffinityDiscoveryRequestTask(ticket.task)
+  ) {
+    return ticket.task;
+  }
+  const refreshedTask = ticket.refreshRequestTask(ticket.task, runtime);
+  if (
+    refreshedTask &&
+    typeof refreshedTask === "object" &&
+    !Array.isArray(refreshedTask)
+  ) {
+    ticket.task = refreshedTask;
+  }
+  return ticket.task;
+}
+
 function settleDispatchWaiter(ticket, result) {
   if (!ticket || ticket.settled) return false;
   ticket.settled = true;
@@ -925,9 +1538,13 @@ function settleDispatchWaiter(ticket, result) {
 
 /**
  * 获取复合租约；只有动态容量/健康门暂不可用时才进入可取消 waiter。
+ * discovery waiter 可通过同步 refreshRequestTask(currentTask, runtime) 刷新 concrete constraint。
  */
 export function acquireCompositeLease(runtime, requestTask, options = {}) {
   const signal = options.signal || null;
+  const refreshRequestTask = typeof options.refreshRequestTask === "function"
+    ? options.refreshRequestTask
+    : null;
   if (signal?.aborted) {
     return Promise.resolve({ lease: null, reason: "client_aborted" });
   }
@@ -958,6 +1575,7 @@ export function acquireCompositeLease(runtime, requestTask, options = {}) {
       readySequence: runtime.nextReadySequence++,
       task: requestTask,
       excludedCandidateIds,
+      refreshRequestTask,
       signal,
       onAbort: null,
       resolve,
@@ -984,7 +1602,8 @@ export function drainProviderPoolDispatchWaiters(runtime) {
     let settledResult = null;
     for (let index = 0; index < runtime.dispatchWaiters.length; index += 1) {
       const ticket = runtime.dispatchWaiters[index];
-      const result = tryAcquireCompositeLease(runtime, ticket.task, {
+      const requestTask = refreshDispatchWaiterRequestTask(runtime, ticket);
+      const result = tryAcquireCompositeLease(runtime, requestTask, {
         excludedCandidateIds: ticket.excludedCandidateIds,
       });
       if (result.lease || !isTemporaryDispatchReason(result.reason)) {
